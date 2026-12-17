@@ -1,0 +1,41 @@
+# Private extra pages and their tests: kept local, loaded through EXTRAS in .env
+money.py
+security.py
+vision.py
+cam.py
+test_extras.py
+
+# Secrets and personal settings
+.env
+*.env
+!.env.example
+
+# Personal data the server collects (jobs, money, notifications, camera events)
+*.db
+*.db-shm
+*.db-wal
+*.db.bak-*
+*.bak-*
+logos/
+files/
+events/
+applications.md
+
+# Logs
+*.log
+log.txt
+
+# Planning notes and mockups (personal, not part of the code)
+overhaul.md
+mockups/
+*.mockup.*
+
+# Scratch and one-off scripts
+first.txt
+backfill.txt
+eval_triage.py
+icon-line-transparent.png
+
+# Python
+__pycache__/
+*.pyc
