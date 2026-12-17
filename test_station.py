@@ -245,7 +245,7 @@ station.act(c, "1", "unapply")
 assert c.execute("select applied_at, outcome from jobs where id='1'").fetchone()[:] == (None, None)
 assert not c.execute("select 1 from replies where job_id='1'").fetchone()
 fr.shutdown(); fr.server_close()
-# --- Home: Gemma's brief, repos of the day, Spotify plays, music picks
+# --- Gemma's morning brief (pushed at 08:00 by the digest)
 class FakeGemma(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -257,35 +257,17 @@ class FakeGemma(BaseHTTPRequestHandler):
 fg = ThreadingHTTPServer(("127.0.0.1", 0), FakeGemma)
 threading.Thread(target=fg.serve_forever, daemon=True).start()
 os.environ["LLM_URL"] = f"http://127.0.0.1:{fg.server_port}/v1/chat/completions"
-assert "Write it now" in station.render(c, "/") and 'href="/" class=on' in station.render(c, "/")
 b = station.write_brief(c)
-assert b["text"] == "brief <b>text</b>" and "brief &lt;b&gt;text" in station.render(c, "/") and "Rewrite" in station.render(c, "/")
-repo = {"name": "o/r", "url": "https://github.com/o/r", "avatar": "a", "lang": "Python", "topics": ["homelab"], "stars": 1200,
-        "forks": 3, "open": 4, "release": "v1", "license": "MIT", "sum": "<i>sum</i>", "why": "w", "try": "t",
-        "secs": [["What it is", "what"], ["Health", "fine"]]}
-station.daily_put(c, "repos", [repo])
-home = station.render(c, "/")
-assert "o/r" in home and "★ 1,200" in home and "&lt;i&gt;sum" in home and "Read Gemma" in home and 'data-r="Want to try"' in home
-now = station.now()
-for i, (tr, name) in enumerate((("t1", "Song A"), ("t1", "Song A"), ("t2", "Song B"))):
-    c.execute("insert into plays values(?,?,?,?,?,?)", (now - 60 * i, tr, name, "Fred again..", "", "spotify:track:" + tr))
-assert [(r["name"], r["n"]) for r in station.top_tracks(c, now - station.DAY)] == [("Song A", 2), ("Song B", 1)]
-assert "Song A" in station.render(c, "/") and "2 plays" in station.render(c, "/")
-station.spotify = lambda path: {"tracks": {"items": [{"id": "x9", "name": "Kerala", "artists": [{"name": "Bonobo"}],
-                                                      "album": {"images": []}, "external_urls": {"spotify": "https://open.spotify.com/track/x9"}}]}}
-picks = station.music_picks(c)
-assert [(p["name"], p["artist"]) for p in picks] == [("Kerala", "Bonobo")] and picks[0]["why"] == "close to Fred again.."
-os.environ.pop("SPOTIFY_REFRESH_TOKEN", None)
-assert station.sync_spotify(c) == "not set up"
+assert b["text"] == "brief <b>text</b>"
 fg.shutdown(); fg.server_close()
-# --- jobs ordered by score unless asked for date; LinkedIn's "Not Applicable" seniority hidden; tracks link to Spotify
+# --- jobs ordered by score unless asked for date; LinkedIn's "Not Applicable" seniority hidden; Jobs is the start page
 c.execute("update jobs set seniority='Not Applicable' where id='1'")
 assert "Not Applicable" not in station.job_detail(c, "1")
 assert 'class=on aria-current=true>score' in station.render(c, "/jobs") and "<h3 class=day>" not in station.render(c, "/jobs")
 assert "<h3 class=day>" in station.render(c, "/jobs", {"sort": "date"})
-assert "https://open.spotify.com/track/t1" in station.render(c, "/")
+assert ">Jobs</h1>" in station.render(c, "/") and 'href="/jobs" class=on' in station.render(c, "/")
 assert "rel=icon" in station.render(c, "/")
-assert station.ntfy_icon().endswith("/icon-line.png") and "spotify:" in station.render(c, "/")
+assert station.ntfy_icon().endswith("/icon-line.png")
 # --- CV + cover letter as one zip; only files that exist, basenames only
 import io, zipfile
 srv = ThreadingHTTPServer(("127.0.0.1", 0), station.Handler)
@@ -443,25 +425,29 @@ fx.TAB, fx.SCHEMA = (1, "/fake", "Fake"), "create table if not exists fake(x);"
 fx.render = lambda c, q: ("Fake page", station.chip("fake chip"), "<p>fake body</p>")
 fx.owns = lambda p: "fake" in p
 fx.problems = lambda c, since: ["a fake problem"]
+fx.NET = (("fake-net", 60, lambda c: "fake net ran"),)
+fx.daily = lambda c: "fake daily"
+fx.form = lambda h, c, u, data: u.path == "/fake-form" and (h.send(200, data.get("x", ""), "text/plain") or True)
 fx.get = lambda h, u: u.path == "/fake.txt" and (h.send(200, "fake route", "text/plain") or True)
 sys.modules["fake_extra"] = fx
 os.environ["EXTRAS"] = "fake_extra"
-assert [t for _, t in station.tabs()] == ["Home", "Fake", "Jobs", "Server"]
+assert [t for _, t in station.tabs()] == ["Jobs", "Fake", "Server"]
 assert ">Fake page</h1>" in station.render(c, "/fake") and "fake body" in station.render(c, "/fake")
 assert station.db().execute("select count(*) from fake").fetchone()[0] == 0
 assert "a fake problem" in station.brief_facts(c)["problems"]
-F2 = {"new": 0, "strong": [], "apps": [], "problems": ["2 local model calls failed", "a fake problem"]}
-real_get = station.daily_get
-with um.patch.object(station, "daily_get", lambda c, k: ({"facts": F2}, 0) if k == "brief" else real_get(c, k)):
-    h = station.render(c, "/")
-assert '<a href="/server">2 local model calls failed' in h and '<a href="/fake">a fake problem' in h
+assert station.collect(c)["fake-net"] == "fake net ran"
+station.meta(c, "daily_done", {})
+with um.patch.object(station, "write_brief", lambda c: None):  # the daily hook runs after 05:00
+    msg = station.daily_once(c)
+assert msg == ("1 daily: fake daily" if station.datetime.now().hour >= 5 else "0")
 srv = ThreadingHTTPServer(("127.0.0.1", 0), station.Handler)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{srv.server_port}"
 assert call("/fake.txt") == (200, b"fake route") and call("/fake")[0] == 200 and call("/nope.txt")[0] == 404
+assert call("/fake-form", {"x": "posted"}) == (200, b"posted")
 srv.shutdown(); srv.server_close()
 os.environ.pop("EXTRAS")
-assert [t for _, t in station.tabs()] == ["Home", "Jobs", "Server"]
+assert [t for _, t in station.tabs()] == ["Jobs", "Server"]
 # --- closed by the employer: both LinkedIn signals must agree; applied jobs only get a note
 assert station.linkedin_state('<h3>No longer accepting applications</h3>') == "closed"
 assert station.linkedin_state('<a class="public_jobs_apply-link-onsite">Apply</a>') == "open"
@@ -793,6 +779,4 @@ assert station.salary_like({"lo": 45000, "hi": 55000, "per": "year"}) and statio
 jp_ = station.render(c, "/jobs")
 assert 'id=jq' in jp_ and 'data-q="' in jp_ and "<p class=hits id=hits hidden></p>" in jp_ and "data-k=orange" in jp_
 assert jp_.index("<p class=hits") < jp_.index("<section class=list")
-hs = station.home_section(c)
-assert "/jobs?job=" in hs or "No applications" in hs or "minis" not in hs
 print("all checks passed")

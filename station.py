@@ -2,7 +2,7 @@
 """Station: job alerts and company boards -> local pre-evaluation -> career-ops scoring (PC worker),
 plus live monitoring of the phone it runs on. One SQLite file, one process.
 
-Usage: python station.py serve | collect | digest | daily | watchdog
+Usage: python station.py serve | collect | digest | watchdog
 Standard library only, so it runs on Termux with just `pkg install python`.
 """
 import base64, io, zipfile, email, email.header, email.utils, html, imaplib, json, os, re, sqlite3, sys, time
@@ -36,9 +36,7 @@ create table if not exists llm_calls(
   at integer, ok integer, ms integer, prompt_n integer, prompt_ms real, gen_n integer, gen_ms real, err text);
 create table if not exists samples(at integer primary key, data text);
 create table if not exists events(at integer, kind text, detail text);
-create table if not exists plays(at integer primary key, track text, name text, artist text, image text, uri text);
 create table if not exists daily(day text, kind text, data text, at integer, primary key(day, kind));
-create table if not exists ratings(name text primary key, rating text, topics text, lang text, at integer);
 create table if not exists replies(
   id text primary key, job_id text, at integer, kind text, round integer, thread text, source text, subject text);
 """
@@ -61,7 +59,9 @@ def extras():
     """Optional page modules listed in EXTRAS in .env (comma-separated module names next to this file).
     Each may define: TAB = (position, path, title), SCHEMA, render(c, q) -> (title, chips, body), start(),
     get(handler, u) / post(handler, u, size) -> True if handled, on_notification(c, app, title, text, at),
-    problems(c, since), owns(problem), quiet(problems), status(health), digest(c, since), cli(cmd, c)."""
+    form(handler, c, u, data) -> True if handled (a parsed POST), NET = ((name, every_seconds, step(c)), ...),
+    daily(c) (once-a-day model work), problems(c, since), owns(problem), quiet(problems), status(health),
+    digest(c, since), cli(cmd, c)."""
     return [importlib.import_module(n.strip()) for n in (env("EXTRAS") or "").split(",") if n.strip()]
 
 
@@ -651,7 +651,6 @@ NET_STEPS = (  # (name, every seconds, step): the network side, run continuously
     ("sources", 60, collect_sources),  # each board keeps its own pace inside
     ("pages", 60, lambda c: fetch_jobs(c, budget=120)),
     ("closed", 600, lambda c: check_closed(c, budget=120)),
-    ("spotify", 1800, lambda c: sync_spotify(c)),
     ("alerts", 60, lambda c: f"{alert_new(c)} pushed"),
 )
 
@@ -659,7 +658,7 @@ NET_STEPS = (  # (name, every seconds, step): the network side, run continuously
 def net_loop():
     c, last = db(), {}
     while True:
-        for name, every, step in NET_STEPS:
+        for name, every, step in NET_STEPS + tuple(s for m in extras() for s in getattr(m, "NET", ())):
             if time.time() - last.get(name, 0) < every:
                 continue
             last[name] = time.time()
@@ -693,11 +692,12 @@ def gemma_steps(c):
 
 
 def daily_once(c):
-    """Repos and music picks once a day, and the morning brief before the 08:00 push, whenever the model is free."""
+    """Extras' once-a-day model work, and the morning brief before the 08:00 push, whenever the model is free."""
     done, today_ = meta(c, "daily_done") or {}, datetime.now().strftime("%Y-%m-%d")
     if datetime.now().hour >= 5 and done.get("daily") != today_:
         meta(c, "daily_done", {**done, "daily": today_})
-        return "1 daily: " + run_daily(c)
+        if (r := hooks("daily", c)):
+            return "1 daily: " + "; ".join(map(str, r))
     if 6 <= datetime.now().hour < 8 and done.get("brief") != today_:
         meta(c, "daily_done", {**done, "brief": today_})
         write_brief(c)
@@ -2156,7 +2156,8 @@ def collect(c):
     try:
         report = {}
         for name, fn in (("alerts", collect_alerts), ("replies", collect_replies), ("linkedin", fetch_jobs),
-                         ("closed", check_closed), ("spotify", sync_spotify), ("pre-eval", pre_evaluate)):
+                         ("closed", check_closed), *[(n, f) for m in extras() for n, _, f in getattr(m, "NET", ())],
+                         ("pre-eval", pre_evaluate)):
             try:
                 report[name] = fn(c)
             except Exception as e:  # one broken step must not stop the others
@@ -2198,175 +2199,8 @@ def daily_put(c, kind, data):
     c.execute("insert or replace into daily values(?,?,?,?)", (today(), kind, json.dumps(data), now()))
 
 
-# ---------- Spotify (Web API app "Station"; token from spotify_login.py on the PC) ----------
-SP = {"tok": None, "exp": 0}
-
-
-def spotify(path):
-    if time.time() > SP["exp"] - 60:
-        auth = base64.b64encode(f'{env("SPOTIFY_CLIENT_ID")}:{env("SPOTIFY_CLIENT_SECRET")}'.encode()).decode()
-        req = urllib.request.Request("https://accounts.spotify.com/api/token", headers={"Authorization": "Basic " + auth},
-                                     data=urllib.parse.urlencode({"grant_type": "refresh_token",
-                                                                  "refresh_token": env("SPOTIFY_REFRESH_TOKEN")}).encode())
-        t = json.load(urllib.request.urlopen(req, timeout=20))
-        SP.update(tok=t["access_token"], exp=time.time() + t.get("expires_in", 3600))
-    req = urllib.request.Request("https://api.spotify.com/v1" + path, headers={"Authorization": "Bearer " + SP["tok"]})
-    return json.load(urllib.request.urlopen(req, timeout=20))
-
-
-def sync_spotify(c):
-    """Spotify only keeps your last 50 plays, so every collect run copies new ones into the plays table."""
-    if not env("SPOTIFY_REFRESH_TOKEN"):
-        return "not set up"
-    last = c.execute("select max(at) from plays").fetchone()[0] or 0
-    items = spotify(f"/me/player/recently-played?limit=50&after={last * 1000}").get("items", [])
-    n = 0
-    for it in items:
-        t = it["track"]
-        at = int(datetime.fromisoformat(it["played_at"].replace("Z", "+00:00")).timestamp())
-        img = (t.get("album", {}).get("images") or [{}])[-1].get("url")
-        n += c.execute("insert or ignore into plays values(?,?,?,?,?,?)",
-                       (at, t["id"], t["name"], ", ".join(a["name"] for a in t["artists"]), img, t["uri"])).rowcount
-    return f"{n} new plays"
-
-
-def top_tracks(c, since, limit=5):
-    return c.execute("select track, name, artist, image, count(*) n from plays where at>=? group by track "
-                     "order by n desc, max(at) desc limit ?", (since, limit)).fetchall()
-
-
-def music_picks(c):
-    """New listens: artists Gemma thinks sit near your week's favourites, checked against Spotify search."""
-    fav = [r[0] for r in c.execute("select substr(artist, 1, instr(artist || ',', ',') - 1) a, count(*) n from plays "
-                                   "where at>=? group by a order by n desc limit 6", (now() - 7 * DAY,))]
-    if not fav:
-        return []
-    played = {r[0] for r in c.execute("select distinct track from plays")}
-    # "like" is a fixed choice: free-text reasons made Gemma loop until it ran out of tokens
-    schema = {"type": "object", "required": ["picks"], "properties": {"picks": {
-        "type": "array", "minItems": 3, "maxItems": 6, "items": {"type": "object", "required": ["artist", "like"],
-        "properties": {"artist": {"type": "string", "maxLength": 40}, "like": {"enum": fav}}}}}}
-    ans = llm_json("Suggest 6 real music artists this listener probably does not know yet, similar in sound to their "
-                   "favourites, none of the favourites themselves. like: the favourite each one is closest to.",
-                   "Favourites this week: " + ", ".join(fav), schema, c,
-                   lambda d: isinstance(d.get("picks"), list), max_tokens=300) or {"picks": []}
-    out, favl = [], {f.casefold() for f in fav}
-    for p in ans["picks"]:
-        name = p.get("artist", "").strip()
-        if not name or name.casefold() in favl:
-            continue
-        try:
-            hits = spotify("/search?" + urllib.parse.urlencode({"q": f'artist:"{name}"', "type": "track", "limit": 5}))
-        except OSError:
-            continue
-        for t in hits.get("tracks", {}).get("items", []):
-            if t["artists"][0]["name"].casefold() == name.casefold() and t["id"] not in played:
-                out.append({"name": t["name"], "artist": t["artists"][0]["name"], "why": f"close to {p.get('like', '')}",
-                            "image": (t["album"].get("images") or [{}])[-1].get("url"),
-                            "url": t["external_urls"].get("spotify")})
-                break
-        if len(out) == 5:
-            break
-    return out
-
-
-# ---------- repos of the day (GitHub search, summarised by Gemma) ----------
-# Who the repo picks are for: INTERESTS (GitHub topics, comma-separated) and PROFILE (one sentence) in .env.
-INTERESTS = lambda: [t.strip() for t in env("INTERESTS", "self-hosted,homelab,data-science,machine-learning,llm").split(",") if t.strip()]
-PROFILE = lambda: env("PROFILE", "a developer who runs a small homelab")
-RATINGS = {"Want to try": 3, "Interesting": 1, "Not for me": -3}
-
-
-def gh(path, raw=False):
-    h = {"Accept": "application/vnd.github.raw" if raw else "application/vnd.github+json", "User-Agent": "station"}
-    if env("GITHUB_TOKEN"):
-        h["Authorization"] = "Bearer " + env("GITHUB_TOKEN")
-    with urllib.request.urlopen(urllib.request.Request("https://api.github.com" + path, headers=h), timeout=30) as r:
-        data = r.read()
-    return data.decode("utf-8", "replace") if raw else json.loads(data)
-
-
-def pick_repos(c, n=3):
-    since = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-    seen = {r["name"] for d in c.execute("select data from daily where kind='repos'")
-            for r in json.loads(d[0] or "[]")} | {r[0] for r in c.execute("select name from ratings")}
-    taste = defaultdict(int)
-    for r in c.execute("select * from ratings"):
-        for t in json.loads(r["topics"] or "[]") + [r["lang"] or ""]:
-            taste[t] += RATINGS.get(r["rating"], 0)
-    pool = {}
-    for t in INTERESTS():
-        try:
-            res = gh("/search/repositories?" + urllib.parse.urlencode(
-                {"q": f"topic:{t} created:>{since} stars:>20", "sort": "stars", "per_page": 10}))
-        except OSError:
-            continue
-        for r in res.get("items", []):
-            if r["full_name"] not in seen and not r.get("fork") and not r.get("archived"):
-                pool[r["full_name"]] = r
-    score = lambda r: r["stargazers_count"] ** 0.5 + sum(taste[t] for t in r.get("topics", []) + [r.get("language") or ""])
-    return sorted(pool.values(), key=score, reverse=True)[:n]
-
-
-def clean_md(text):
-    text = re.sub(r"<[^>]+>|!\[[^\]]*\]\([^)]*\)|\[!\[.*?\]\(.*?\)\]\(.*?\)", " ", text)
-    return re.sub(r"\n{3,}", "\n\n", text)
-
-
 STR = lambda *keys: {"type": "object", "required": list(keys), "properties": {k: {"type": "string"} for k in keys}}
 filled = lambda d: all(isinstance(v, str) and v.strip() for v in d.values())
-
-
-def repo_summary(c, r):
-    """Three short model passes (Gemma's context is 4,096 tokens): README, activity, then what it means for you."""
-    full = r["full_name"]
-    try:
-        readme = clean_md(gh(f"/repos/{full}/readme", raw=True))[:5000]
-    except OSError:
-        readme = r.get("description") or ""
-    try:
-        issues = gh(f"/repos/{full}/issues?state=all&sort=updated&per_page=30")
-    except OSError:
-        issues = []
-    try:
-        rel = gh(f"/repos/{full}/releases/latest")
-    except OSError:
-        rel = {}
-    a = llm_json("Explain a GitHub project to a developer in plain words, only from its README. 'what': 2 sentences on "
-                 "what it is. 'how': 2 sentences on how it works or is used. 'one_line': one sentence summary.",
-                 f"Repo: {full}\n\n{readme}", STR("what", "how", "one_line"), c, filled, 350)
-    act = "\n".join(f"{'PR' if 'pull_request' in i else 'Issue'} ({i['state']}): {i['title']}" for i in issues[:30])
-    stats = (f"Stars {r['stargazers_count']}, forks {r['forks_count']}, open issues and PRs {r['open_issues_count']}, "
-             f"created {r['created_at'][:10]}, last push {r['pushed_at'][:10]}, latest release "
-             f"{rel.get('tag_name') or 'none'} {(rel.get('published_at') or '')[:10]}")
-    b = llm_json("Judge a GitHub project's health from its stats, recent issue and pull request titles, and release "
-                 "notes. 'health': 2 sentences on activity and maintenance. 'community': 1-2 sentences on forks, "
-                 "contributors' interest and common problems people report.",
-                 f"Repo: {full}\n{stats}\n\nRecent activity:\n{act}\n\nRelease notes:\n{(rel.get('body') or '')[:1200]}",
-                 STR("health", "community"), c, filled, 300)
-    if not a:
-        return None
-    d = llm_json(f"The reader is {PROFILE()}. 'why': one sentence on why this project could matter to them. 'try': one "
-                 "sentence on the quickest way to try it on their setup.",
-                 f"Repo: {full}\n{a['what']} {a['how']}", STR("why", "try"), c, filled, 350) or {"why": "", "try": ""}
-    return {"name": full, "url": r["html_url"], "avatar": r["owner"]["avatar_url"] + "&s=80", "lang": r.get("language") or "",
-            "topics": r.get("topics", []), "stars": r["stargazers_count"], "forks": r["forks_count"],
-            "open": r["open_issues_count"], "release": rel.get("tag_name") or "", "license": (r.get("license") or {}).get("spdx_id") or "",
-            "sum": a["one_line"], "why": d["why"], "try": d["try"],
-            "secs": [["What it is", a["what"]], ["How it works", a["how"]]]
-                    + ([["Health", b["health"]], ["Forks and community", b["community"]]] if b else [])
-                    + ([["For you", d["why"] + " " + d["try"]]] if d["why"] else [])}
-
-
-def run_daily(c):
-    with model_turn():
-        repos = [x for x in (repo_summary(c, r) for r in pick_repos(c)) if x]
-        daily_put(c, "repos", repos)
-        try:
-            daily_put(c, "music", music_picks(c))
-        except OSError as e:
-            daily_put(c, "music", {"error": str(e)})
-    return f"{len(repos)} repos"
 
 
 # ---------- Gemma's morning brief ----------
@@ -2865,7 +2699,7 @@ def trends_section(c, f=None):
     return "".join(out)
 
 
-TABS = (("/", "Home"), ("/jobs", "Jobs"), ("/server", "Server"))
+TABS = (("/jobs", "Jobs"), ("/server", "Server"))
 
 
 def tabs():
@@ -2949,85 +2783,6 @@ def page(active, title, chips, body, c=None):
                     f"<div class=chips id=chips>{chips}</div></header>", body, "</main>", bar, "</body></html>"])
 
 
-def home_chips(c):
-    b, at = daily_get(c, "brief")
-    last = c.execute("select max(at) from plays").fetchone()[0]
-    return (chip(f"Brief {datetime.fromtimestamp(at):%a %H:%M}" if at else "Brief at 08:00", "Written by Gemma on the server")
-            + chip(f"Spotify: last play {datetime.fromtimestamp(last):%d %b %H:%M}" if last else "Spotify: no plays synced yet"))
-
-
-def home_section(c):
-    e = html.escape
-    b, at = daily_get(c, "brief")
-    f = (b or {}).get("facts") or brief_facts(c)
-    if b and b.get("text"):
-        paras = "".join(f"<p class=brief>{e(x)}</p>" for x in b["text"].split("\n") if x.strip())
-        meta_line = f"Written by Gemma {datetime.fromtimestamp(at):%a %d %b at %H:%M} · took {b.get('secs', 0)} s"
-    else:
-        paras = "<p class=muted>Gemma writes the brief every morning at 08:00. You can ask for one now.</p>"
-        meta_line = ""
-    jobs = "".join(f'<a class="mini b-green" href="/jobs?job={e(urllib.parse.quote(str(j["id"])))}"><img src="/logo/{e(j["id"])}" alt="" loading=lazy>'
-                   f'<span><b>{e(j["title"] or "")}</b>{e(j["company"] or "")} · {e(j["city"])}</span>'
-                   f'<em>{j["score"]:.1f}</em></a>' for j in f["strong"])
-    h = health(c)
-    apps = "".join((f'<li><a class=al href="/jobs?job={e(urllib.parse.quote(str(a["id"])))}"><b>{e(a["company"] or "")}</b> · '
-                    f'{e(a["status"])}</a></li>' if a.get("id") else f'<li><b>{e(a["company"] or "")}</b> · {e(a["status"])}</li>')
-                   for a in f["apps"]) or "<li class=muted>No applications yet.</li>"
-    probs = f["problems"] or []
-    quiet = [x for x, bad in ((f"{h['temp']:.0f} °C" if h["temp"] else "", h["hot"]),
-                              ("Local model runs all succeeded", any("model" in p for p in probs)),
-                              *sum(hooks("quiet", probs), [])) if x and not bad]
-    out = ["<div class=home><article class='card hb1'><h2>Morning brief</h2>", paras,
-           f"<div class=minis>{jobs}</div>" if jobs else "",
-           f"<div class=bmeta><span>{meta_line}</span><form method=post action=/home><button name=a value=brief>"
-           f"{'Rewrite' if meta_line else 'Write it now'}</button><button name=a value=send>Send to phone</button></form></div>"
-           "</article><aside class=hside>",
-           f"<div class=card><h3>Applications</h3><ul>{apps}</ul></div>",
-           "<div class=card><h3>Needs attention</h3>" + ("".join(  # an extra's own problems link to its page, the rest to Server
-               f'<p class=warn><a href="{next((m.TAB[1] for m in extras() if hasattr(m, "owns") and m.owns(p)), "/server")}">'
-               f'{e(p)} ›</a></p>' for p in probs)
-                                                       or "<p class=muted>Nothing.</p>") + "</div>",
-           "<div class=card><h3>All quiet</h3><ul>" + "".join(f"<li>{e(x)}</li>" for x in quiet) + "</ul></div></aside></div>"]
-    repos, _ = daily_get(c, "repos")
-    rated = {r["name"]: r["rating"] for r in c.execute("select name, rating from ratings")}
-    out.append("<section class=card id=repos><h2>Repos of the day <span>Picked from GitHub and summarised by Gemma. "
-               "Rate them so later picks fit you better.</span></h2>")
-    if repos:
-        out.append("<div class=repos>")
-        for i, r in enumerate(repos):
-            stats = " · ".join(x for x in (f"★ {r['stars']:,}", f"{r['forks']:,} forks", f"{r['open']:,} open issues and PRs",
-                                           r["release"], r["license"]) if x)
-            secs = "".join(f"<h4>{e(h_)}</h4><p>{e(t)}</p>" for h_, t in r["secs"])
-            btns = "".join(f'<button class="rate{" on" if rated.get(r["name"]) == k else ""}" data-n="{e(r["name"])}" '
-                           f'data-r="{k}">{k}</button>' for k in RATINGS)
-            out.append(f'<div class=repo><button class=rcard onclick="document.getElementById(\'rp{i}\').showModal()">'
-                       f'<span class=rh><img src="{e(r["avatar"])}" alt=""><b>{e(r["name"])}</b><small>{e(r["lang"])}</small></span>'
-                       f'<small class=rs>{e(stats)}</small><span>{e(r["sum"])}</span>'
-                       + (f'<small><b>Why you:</b> {e(r["why"])}</small><small><b>Try it:</b> {e(r["try"])}</small>' if r["why"] else "")
-                       + f'<small class=lnk>Read Gemma\'s full summary</small></button>'
-                       f'<div class=rrate><small>How relevant?</small>{btns}</div></div>'
-                       f'<dialog id=rp{i} class=rdlg><div class=dh><img src="{e(r["avatar"])}" alt=""><div><h3>{e(r["name"])}</h3>'
-                       f'<div class=meta>{e(stats)}</div></div><a class=btn href="{e(r["url"])}" target=_blank rel=noopener>Open on GitHub</a>'
-                       f'<button class=x onclick="this.closest(\'dialog\').close()" aria-label=Close>×</button></div>{secs}</dialog>')
-        out.append("</div>")
-    else:
-        out.append("<p class=muted>The first picks arrive tomorrow morning (Gemma reads each repo overnight).</p>")
-    out.append("</section>")
-    music, _ = daily_get(c, "music")
-    row = lambda img, name, artist, right, url: (
-        f'<li><a href="{e(url or "")}" target=_blank rel=noopener><img src="{e(img or "")}" alt="" loading=lazy>'
-        f'<span><b>{e(name)}</b>{e(artist)}</span><small>{right}</small></a></li>')
-    track_url = lambda tid: f"https://open.spotify.com/track/{tid}"
-    col = lambda title, items: f"<div><h3>{title}</h3><ol class=tracks>{''.join(items) or '<li class=muted>Nothing yet.</li>'}</ol></div>"
-    day = [row(r["image"], r["name"], r["artist"], f"{r['n']} play{'s' * (r['n'] != 1)}", track_url(r["track"])) for r in top_tracks(c, now() - DAY)]
-    week = [row(r["image"], r["name"], r["artist"], f"{r['n']} play{'s' * (r['n'] != 1)}", track_url(r["track"])) for r in top_tracks(c, now() - 7 * DAY)]
-    new = [row(m["image"], m["name"], f'{m["artist"]} · {m["why"]}', "New", m["url"]) for m in music] if isinstance(music, list) else []
-    out.append("<section class=card><h2>Music <span>From Spotify, synced every 30 minutes.</span></h2><div class=music>"
-               + col("Top tracks, last 24 hours", day) + col("Top tracks, this week", week) + col("New listens for today", new)
-               + "</div></section>" + HOME_JS)
-    return "".join(out)
-
-
 def render(c, path="/", q=None):
     q = q or {}
     for m in extras():
@@ -3037,7 +2792,7 @@ def render(c, path="/", q=None):
         return page(path, "Server", chip("connecting…"), SERVER_BODY, c)
     if path == "/jobs":
         return page(path, "Jobs", jobs_chips(c), jobs_section(c, focus_of(q), q.get("sort") == "date"), c)
-    return page(path, datetime.now().strftime("%A %d %B"), home_chips(c), home_section(c), c)
+    return page("/jobs", "Jobs", jobs_chips(c), jobs_section(c, focus_of(q), q.get("sort") == "date"), c)  # the start page
 
 
 # ---------- web server ----------
@@ -3080,7 +2835,7 @@ class Handler(BaseHTTPRequestHandler):
             if hasattr(m, "get") and m.get(self, u):
                 return
         with db() as c:
-            if u.path in [p for p, _ in tabs()]:
+            if u.path in [p for p, _ in tabs()] + ["/"]:
                 return self.send(200, render(c, u.path, dict(urllib.parse.parse_qsl(u.query))))
             if u.path in ("/icon.png", "/favicon.ico", "/icon-line.png"):
                 name = "icon-line.png" if u.path == "/icon-line.png" else "icon.png"
@@ -3166,22 +2921,9 @@ class Handler(BaseHTTPRequestHandler):
                 meta(c, "sources_msg", add_source(c, data.get("name"), data.get("url")) if data["a"] == "add"
                      else remove_source(c, data.get("name")))
                 return self.send(303, "", headers={"Location": "/jobs#sources"})
-            if u.path == "/home" and data.get("a") in ("brief", "send"):
-                if data["a"] == "brief":
-                    threading.Thread(target=lambda: write_brief_now(), daemon=True).start()
-                else:
-                    b, _ = daily_get(c, "brief")
-                    if b and b.get("text") and env("NTFY_URL"):
-                        urllib.request.urlopen(urllib.request.Request(env("NTFY_URL"), data=b["text"].encode(),
-                                                                      headers={"Title": "Station", "Icon": ntfy_icon()}), timeout=30).close()
-                return self.send(303, "", headers={"Location": "/"})
-            if u.path == "/rate" and data.get("r") in RATINGS:
-                repos, _ = daily_get(c, "repos")
-                r = next((x for x in repos or [] if x["name"] == data.get("n")), None)
-                if r:
-                    c.execute("insert or replace into ratings values(?,?,?,?,?)",
-                              (r["name"], data["r"], json.dumps(r["topics"]), r["lang"], now()))
-                return self.send(200 if r else 404, "{}", "application/json")
+            for m in extras():
+                if hasattr(m, "form") and m.form(self, c, u, data):
+                    return
             if u.path in ("/api/score", "/api/go", "/api/adzuna", "/api/linkedin"):
                 if not self.worker_ok():
                     return self.send(401, "Unauthorized")
@@ -3413,26 +3155,6 @@ a.al{text-decoration:none}a.al:hover b{text-decoration:underline}
 
 @media (max-width:560px){nav{gap:2px;padding:8px 4px}nav a{padding:6px 9px;font-size:14px}
  .sbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.sbar a{white-space:nowrap}}
-.home{display:flex;flex-wrap:wrap;gap:16px;margin-bottom:16px}.hb1{flex:2 1 560px;display:flex;flex-direction:column;gap:10px}
-.hb1 h2,section.card h2{font-size:17px;margin:0 0 6px}section.card h2 span{font-size:13px;font-weight:400;color:var(--muted);margin-left:8px}
-p.brief{font-size:16px;line-height:1.6;margin:0;max-width:70ch}.minis{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}
-a.mini{display:flex;gap:10px;align-items:center;text-decoration:none;border:1px solid var(--line);border-left:4px solid var(--good);border-radius:8px;padding:8px 10px;font-size:13px}
-a.mini img{width:32px;height:32px;border-radius:6px;object-fit:contain}a.mini span{flex:1;min-width:0;color:var(--muted)}a.mini b{display:block;color:var(--fg);font-weight:600}
-a.mini em{font-style:normal;font-weight:700;color:var(--good)}.bmeta{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:auto;font-size:13px;color:var(--muted)}
-.bmeta form{margin-left:auto;display:flex;gap:6px}.bmeta button{margin:0}.hside{flex:1 1 280px;display:flex;flex-direction:column;gap:10px}
-.hside ul{margin:0;padding-left:18px;font-size:13px;line-height:1.7}.hside p{font-size:13px;margin:4px 0}section.card{margin-bottom:16px}
-.repos{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}.repo{border:1px solid var(--line);border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
-.rcard{all:unset;cursor:pointer;display:flex;flex-direction:column;gap:6px;font-size:14px}.rcard small{font-size:13px;color:var(--muted)}.rcard small b{color:var(--fg)}
-.rh{display:flex;align-items:center;gap:10px}.rh img{width:28px;height:28px;border-radius:6px}.rh b{flex:1;min-width:0;overflow-wrap:anywhere}
-.rcard .rs{font-size:12px}.rcard .lnk{color:var(--s1)}.rcard:hover .lnk{text-decoration:underline}
-.rrate{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:auto;padding-top:6px;border-top:1px solid var(--line)}.rrate small{color:var(--muted)}
-.rrate button{margin:0;font-size:12px;padding:4px 9px}.rrate button.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
-.rdlg{max-width:760px}.rdlg h4{margin:14px 0 4px}.rdlg p{font-size:15px;line-height:1.6;max-width:72ch}
-.music{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}.music h3{font-size:13px;color:var(--muted)}
-ol.tracks{list-style:none;margin:0;padding:0}ol.tracks li{border-top:1px solid var(--line);font-size:13px}ol.tracks li>a{display:flex;align-items:center;gap:10px;padding:5px 4px;text-decoration:none;color:inherit;border-radius:4px}
-ol.tracks li>a:hover{background:var(--line)}ol.tracks li>a:hover b{text-decoration:underline}
-ol.tracks img{width:36px;height:36px;border-radius:4px;background:var(--line)}ol.tracks span{flex:1;min-width:0;color:var(--muted)}
-ol.tracks b{display:block;color:var(--fg);font-weight:600}ol.tracks small{color:var(--muted)}
 .tbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.sort{margin-left:auto;font-size:13px;color:var(--muted);display:flex;gap:8px}.sort a{color:var(--muted)}.sort a.on{color:var(--fg);font-weight:600;text-decoration:none}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font-size:13px}.kv span:nth-child(odd){color:var(--muted)}
 .core{display:grid;grid-template-columns:44px 1fr 96px;gap:8px;align-items:center;font-size:12px;margin:3px 0}
@@ -3648,15 +3370,6 @@ const want=P.get('job');glide($('.tabs2'));
 if(want){const a=$(`article.job[data-id="${CSS.escape(want)}"]`);if(a){const s=a.closest('section.list'),d=a.closest('details');if(s)pick(s.dataset.b,false);if(d)d.open=true;
 requestAnimationFrame(()=>{a.scrollIntoView({block:'center',behavior:RM?'auto':'smooth'});a.classList.add('ping')})}open1(want)}
 </script>"""
-HOME_JS = """<script>
-if(!/Android|iPhone|iPad/i.test(navigator.userAgent))document.querySelectorAll('ol.tracks a[href^="https://open.spotify.com/"]').forEach(a=>a.onclick=ev=>{
-ev.preventDefault();let left=false;const gone=()=>left=true;window.addEventListener('blur',gone,{once:true});
-location.href='spotify:'+new URL(a.href).pathname.slice(1).replace('/',':');
-setTimeout(()=>{window.removeEventListener('blur',gone);if(!left&&document.visibilityState==='visible')window.open(a.href,'_blank','noopener')},1500)});
-document.querySelectorAll('button.rate').forEach(b=>b.onclick=async()=>{
-const r=await fetch('/rate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({n:b.dataset.n,r:b.dataset.r})});
-if(r.ok)b.parentNode.querySelectorAll('button.rate').forEach(x=>x.classList.toggle('on',x===b))})
-</script>"""
 BAR_JS = """<script>setInterval(async()=>{try{const r=await fetch('/api/bar');if(r.ok)document.getElementById('sbar').innerHTML=await r.text()}catch(e){}},60000)</script>"""
 
 
@@ -3681,9 +3394,6 @@ def main():
     elif cmd == "digest":
         with db() as c:
             send_digest(c)
-    elif cmd == "daily":
-        with db() as c:
-            print(run_daily(c))
     else:
         with db() as c:
             if not any(hooks("cli", cmd, c)):

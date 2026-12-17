@@ -5,7 +5,7 @@ this reads what an app may: per-core clocks and limits, thermal zones, meminfo, 
 the battery through Termux:API, a ping, and llama-server's own endpoints. What can't be read is listed
 on the page instead of being guessed.
 """
-import collections, glob, json, os, re, statistics, subprocess, threading, time, urllib.request
+import collections, glob, json, os, platform, re, shutil, statistics, subprocess, threading, time, urllib.request
 
 TICK = 3            # seconds between live samples
 KEEP_DAYS = 7       # minute samples kept in SQLite for the history charts
@@ -159,7 +159,7 @@ def device_info():
             return subprocess.run(["getprop", k], capture_output=True, text=True, timeout=5).stdout.strip()
         except OSError:
             return ""
-    u = os.uname()
+    u = platform.uname()  # os.uname() is Unix-only; this also works on Windows
     return {"model": prop("ro.product.model"), "android": prop("ro.build.version.release"),
             "soc": prop("ro.soc.model"), "kernel": u.release, "arch": u.machine,
             "cores": os.cpu_count(), "python": ".".join(map(str, __import__("sys").version_info[:3]))}
@@ -185,8 +185,8 @@ def slow_sample():
         except (OSError, subprocess.TimeoutExpired):
             out["ping"] = {"host": host, "loss": 100.0, "ms": None}
     home = os.path.expanduser("~")
-    st = os.statvfs(home)
-    out["disk"] = {"total": st.f_blocks * st.f_frsize // 2**30, "free": st.f_bavail * st.f_frsize // 2**30}
+    st = shutil.disk_usage(home)  # same figures as statvfs, and works on Windows too
+    out["disk"] = {"total": st.total // 2**30, "free": st.free // 2**30}
     out["models_gb"] = round(sum(os.path.getsize(f) for f in glob.glob(home + "/models/*.gguf")) / 2**30, 2)
     return out
 

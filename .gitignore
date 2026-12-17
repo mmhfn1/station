@@ -1,4 +1,6 @@
 # Private extra pages and their tests: kept local, loaded through EXTRAS in .env
+home.py
+spotify_login.py
 money.py
 security.py
 vision.py
@@ -39,3 +41,4 @@ icon-line-transparent.png
 # Python
 __pycache__/
 *.pyc
+li_gate.json

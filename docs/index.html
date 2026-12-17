@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Station: a self-hosted job-search assistant</title>
+<meta name="description" content="Station finds new roles as they're posted, scores them against your profile with a local model, suggests a salary and writes your CV with career-ops. Runs on a spare phone or your PC.">
+<link rel="icon" type="image/png" href="icon.png">
+<style>
+:root{
+  --paper:#f5f6f4;--card:#fff;--ink:#17191c;--muted:#5d636b;--line:#dfe2df;--soft:#eceeeb;
+  --good:#1d7a35;--warn:#946200;--bad:#b42335;--blue:#2563c9;
+  --r:10px;--measure:68ch;
+}
+@media (prefers-color-scheme:dark){:root{
+  --paper:#16181a;--card:#1e2124;--ink:#eceeef;--muted:#a1a7ad;--line:#33373b;--soft:#25282b;
+  --good:#5cc46b;--warn:#e9b04a;--bad:#ff7d8b;--blue:#6aa3ff}}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  font-variant-numeric:tabular-nums}
+a{color:var(--blue);text-underline-offset:.18em}
+a:focus-visible,button:focus-visible{outline:3px solid var(--blue);outline-offset:3px;border-radius:6px}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+header.top{display:flex;align-items:center;gap:12px;padding:20px 0}
+header.top img{width:28px;height:28px}
+header.top b{font-size:17px;letter-spacing:-.01em}
+header.top nav{margin-left:auto;display:flex;gap:20px;font-size:15px}
+header.top nav a{color:var(--muted);text-decoration:none}header.top nav a:hover{color:var(--ink)}
+
+/* hero: the pitch on the left, the product's own board on the right */
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);gap:56px;align-items:center;padding:56px 0 72px}
+h1{font-size:clamp(38px,5.2vw,62px);line-height:1.02;letter-spacing:-.035em;margin:0 0 22px;font-weight:750}
+.lede{font-size:20px;line-height:1.55;color:var(--muted);max-width:34ch;margin:0 0 30px}
+.ctas{display:flex;flex-wrap:wrap;gap:12px}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:11px 18px;border-radius:8px;font-weight:600;font-size:16px;
+  text-decoration:none;border:1px solid var(--line);color:var(--ink);background:var(--card)}
+.btn.primary{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.btn:hover{border-color:var(--muted)}.btn.primary:hover{opacity:.9}
+.fine{margin-top:18px;font-size:14px;color:var(--muted)}
+
+.board{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;
+  box-shadow:0 1px 0 var(--line),0 24px 48px -28px rgba(20,24,28,.35)}
+.bar{display:flex;align-items:center;gap:8px;margin-bottom:12px}
+.tabs{position:relative;display:inline-flex;min-width:0;max-width:100%;overflow-x:auto;scrollbar-width:none;gap:2px;padding:3px;background:var(--paper);border:1px solid var(--line);border-radius:10px}
+.tabs span{position:relative;z-index:1;display:flex;align-items:center;gap:7px;padding:6px 12px;font-size:13px;border-radius:7px;
+  color:var(--muted);white-space:nowrap;transition:color .3s}
+.tabs span.on{color:var(--paper)}
+.tabs i{display:inline-block;width:8px;height:8px;border-radius:50%}
+.tabs em{font-style:normal;opacity:.7}
+.pill{position:absolute;left:0;top:3px;height:calc(100% - 6px);border-radius:7px;background:var(--ink);z-index:0;
+  transition:transform .5s cubic-bezier(.3,1.25,.4,1),width .5s cubic-bezier(.3,1.25,.4,1)}
+.d-g{background:var(--good)}.d-a{background:var(--blue)}.d-w{background:var(--muted)}
+.find{margin-left:auto;width:30px;height:30px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;color:var(--muted)}
+
+.job{display:flex;align-items:center;gap:12px;padding:12px;margin-top:8px;border:1px solid var(--line);
+  border-left:4px solid var(--line);border-radius:8px;background:var(--card)}
+.job.g{border-left-color:var(--good)}.job.w{border-left-color:var(--warn)}.job.a{border-left-color:var(--blue)}
+.logo{flex:none;width:40px;height:40px;border-radius:8px;display:grid;place-items:center;font-weight:700;font-size:15px;color:#fff}
+.job .t{font-weight:650;font-size:15px;line-height:1.25}
+.job .m{font-size:13px;color:var(--muted)}
+.job .s{font-size:12px;color:var(--muted);margin-top:2px}
+.chip{display:inline-block;margin-left:6px;padding:0 7px;border:1px solid currentColor;border-radius:999px;font-size:11px}
+.chip.ok{color:var(--good)}
+.score{margin-left:auto;flex:none;min-width:44px;text-align:center;font-weight:700;font-size:17px;padding:6px 4px;
+  border-radius:8px;border:1px solid var(--line);color:var(--muted)}
+.score.g{color:var(--good);border-color:currentColor}.score.w{color:var(--warn);border-color:currentColor}
+.job.new{border-left-color:var(--muted)}
+.job.new .score{transition:color .4s,border-color .4s}
+.job.new.scored{border-left-color:var(--good);transition:border-color .4s}
+.job.new.scored .score{color:var(--good);border-color:currentColor}
+.job.new .s b{font-weight:400}
+.lift{animation:land .55s cubic-bezier(.2,.8,.2,1) both}
+@keyframes land{from{opacity:0;transform:translateY(-10px)}}
+.board figcaption{font-size:13px;color:var(--muted);margin-top:12px}
+
+section.band{padding:72px 0;border-top:1px solid var(--line)}
+h2{font-size:clamp(28px,3.2vw,38px);line-height:1.1;letter-spacing:-.025em;margin:0 0 14px;font-weight:720}
+.intro{color:var(--muted);font-size:18px;max-width:var(--measure);margin:0 0 40px}
+
+/* the pipeline is a real sequence, so it gets numbers */
+ol.flow{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;counter-reset:s;
+  border:1px solid var(--line);border-radius:var(--r);background:var(--card);overflow:hidden}
+ol.flow li{counter-increment:s;padding:22px 22px 24px;border-right:1px solid var(--line);border-bottom:1px solid var(--line)}
+ol.flow li:nth-child(3n){border-right:0}ol.flow li:nth-child(n+4){border-bottom:0}
+ol.flow li::before{content:counter(s);display:grid;place-items:center;width:28px;height:28px;border-radius:50%;
+  background:var(--soft);font-weight:700;font-size:14px;margin-bottom:12px}
+ol.flow h3{margin:0 0 6px;font-size:18px;letter-spacing:-.01em}
+ol.flow p{margin:0;color:var(--muted);font-size:15.5px;line-height:1.55}
+
+.two{display:grid;grid-template-columns:1fr 1fr;gap:24px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:24px}
+.panel h3{margin:0 0 4px;font-size:19px}
+.panel .who{color:var(--muted);font-size:15px;margin:0 0 16px}
+.panel ul{margin:0;padding-left:20px;font-size:15.5px}.panel li{margin:6px 0}
+.panel pre{margin:16px 0 0;padding:14px 16px;background:var(--paper);border:1px solid var(--line);border-radius:8px;
+  overflow-x:auto;font:14px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}
+
+.salary{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:40px;align-items:start}
+.evidence{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:22px}
+.range{font-size:30px;font-weight:750;letter-spacing:-.02em}
+.range small{display:block;font-size:14px;font-weight:400;color:var(--muted);letter-spacing:0}
+.rows{margin:18px 0 0;padding:0;list-style:none;font-size:15px}
+.rows li{display:grid;grid-template-columns:1fr 120px 36px;gap:12px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
+.rows .w{height:6px;background:var(--soft);border-radius:3px}.rows .w i{display:block;height:6px;border-radius:3px;background:var(--ink)}
+.rows span:last-child{text-align:right;color:var(--muted)}
+blockquote{margin:18px 0 0;padding:12px 16px;border-left:3px solid var(--good);background:var(--paper);border-radius:0 8px 8px 0;
+  font-size:15.5px}
+
+.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;margin:0;padding:0;list-style:none}
+.facts li{border-top:2px solid var(--ink);padding-top:14px}
+.facts b{display:block;font-size:18px;margin-bottom:4px}
+.facts span{color:var(--muted);font-size:15.5px}
+
+footer{border-top:1px solid var(--line);padding:36px 0 56px;color:var(--muted);font-size:14.5px}
+footer p{max-width:var(--measure);margin:0 0 10px}
+
+@media (max-width:900px){
+  .hero,.salary,.two{grid-template-columns:minmax(0,1fr);gap:36px}
+  .hero{padding-top:28px}
+  ol.flow{grid-template-columns:1fr}ol.flow li{border-right:0!important;border-bottom:1px solid var(--line)!important}
+  ol.flow li:last-child{border-bottom:0!important}
+  .facts{grid-template-columns:1fr}
+  header.top nav a.hide-s{display:none}
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="top">
+  <img src="icon.png" alt="">
+  <b>Station</b>
+  <nav aria-label="Site">
+    <a class="hide-s" href="#how">How it works</a>
+    <a class="hide-s" href="#setup">Setup</a>
+    <a href="https://github.com/mmhfn1/station">GitHub</a>
+  </nav>
+</header>
+
+<main>
+<section class="hero">
+  <div>
+    <h1>Your job search, running on hardware you already own.</h1>
+    <p class="lede">Station finds roles the hour they're posted, scores each one against your profile with a local
+      model, tells you what to ask for, and writes the CV when you say go.</p>
+    <div class="ctas">
+      <a class="btn primary" href="https://github.com/mmhfn1/station#choose-a-setup">Set it up</a>
+      <a class="btn" href="https://github.com/mmhfn1/station">View the code</a>
+    </div>
+    <p class="fine">Free and MIT licensed. Python standard library only. Your data never leaves your machine.</p>
+  </div>
+
+  <figure class="board" aria-label="A replica of Station's Jobs page" style="margin:0">
+    <div class="bar">
+      <div class="tabs" id="tabs" aria-hidden="true">
+        <b class="pill" id="pill"></b>
+        <span data-k="g"><i class="d-g"></i>Strong match <em id="n-g">4</em></span>
+        <span data-k="a"><i class="d-a"></i>Applied <em>2</em></span>
+        <span data-k="w"><i class="d-w"></i>Awaiting <em id="n-w">1</em></span>
+      </div>
+      <span class="find" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span>
+    </div>
+    <div id="list">
+      <div class="job new" id="fresh">
+        <div class="logo" style="background:#3f51b5">N</div>
+        <div><div class="t">Data Scientist, Forecasting</div><div class="m">Northwind Labs, Manchester</div>
+          <div class="s" id="fresh-s">Found 2 minutes ago on the company board</div></div>
+        <div class="score" id="fresh-score">–</div>
+      </div>
+      <div class="job g">
+        <div class="logo" style="background:#0f766e">B</div>
+        <div><div class="t">Analytics Engineer</div><div class="m">Brightwell Energy, Leeds</div>
+          <div class="s">Pre 4.3, career-ops 4.4 <span class="chip ok">CV ready</span></div></div>
+        <div class="score g">4.4</div>
+      </div>
+      <div class="job g">
+        <div class="logo" style="background:#9a3412">H</div>
+        <div><div class="t">Data Analyst II</div><div class="m">Harbour &amp; Finch, remote (UK)</div>
+          <div class="s">Pre 4.0, career-ops 4.1</div></div>
+        <div class="score g">4.1</div>
+      </div>
+      <div class="job w">
+        <div class="logo" style="background:#4b5563">Q</div>
+        <div><div class="t">Machine Learning Engineer</div><div class="m">Quarry Systems, London</div>
+          <div class="s">Pre 3.6: asks for 5 years, you have 2</div></div>
+        <div class="score w">3.6</div>
+      </div>
+    </div>
+    <figcaption>Example data. Every job is scored twice: fast on your hardware, then thoroughly by career-ops.</figcaption>
+  </figure>
+</section>
+</main>
+</div>
+
+<section class="band" id="how">
+  <div class="wrap">
+    <h2>From posting to application</h2>
+    <p class="intro">Six steps, most of them automatic. The local model reads and summarises; plain code does the
+      scoring and the arithmetic, so the numbers you see are never made up.</p>
+    <ol class="flow">
+      <li><h3>Found</h3><p>Job alerts from Gmail, company boards on Greenhouse, Lever, Ashby, SmartRecruiters and
+        Workday, plus LinkedIn searches. Fresh finds that pass reach your phone as a push.</p></li>
+      <li><h3>Read</h3><p>The full posting is fetched and checked for whether the employer is still accepting
+        applications, so you don't waste time on closed roles.</p></li>
+      <li><h3>Pre-evaluated</h3><p>The local model pulls out years asked for, visa sponsorship, location, pay and
+        skills. Code turns those facts into a 1–5 score with career-ops' screening rules.</p></li>
+      <li><h3>Scored</h3><p>Jobs that pass go to career-ops on your PC for a second opinion. Each night Station
+        learns from where the two disagreed, and keeps the change only if it helps.</p></li>
+      <li><h3>Priced</h3><p>A salary range from the ad's own pay, the employer's other ads, market data for your
+        level and city, and the pay trend, with a one-line answer ready for the form.</p></li>
+      <li><h3>Applied</h3><p>One click writes a tailored CV and cover letter. Mark it applied, and Station follows
+        replies in your inbox: interview rounds, rejection, offer or silence.</p></li>
+    </ol>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap salary">
+    <div>
+      <h2>A salary you can defend</h2>
+      <p class="intro" style="margin-bottom:0">Station never guesses a number. If the ad states a range, you stay
+        inside it. Otherwise it weighs the evidence it has and shows you exactly how, so you can see why it
+        landed where it did. When there's no evidence, it says so.</p>
+    </div>
+    <div class="evidence" aria-label="Example salary card">
+      <div class="range">£46,000–£50,000<small>a year, high confidence</small></div>
+      <ul class="rows">
+        <li><span>This employer's other ads</span><span class="w"><i style="width:50%"></i></span><span>50%</span></li>
+        <li><span>Market data, same level and city</span><span class="w"><i style="width:31%"></i></span><span>31%</span></li>
+        <li><span>Ads seen by Station</span><span class="w"><i style="width:19%"></i></span><span>19%</span></li>
+      </ul>
+      <blockquote>"Based on the scope of the role and the market for it, I'm looking for £46,000 to £50,000, and I'm
+        happy to discuss the full package."</blockquote>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="setup">
+  <div class="wrap">
+    <h2>Two ways to run it</h2>
+    <p class="intro">Start on one PC in half an hour. Move the always-on part to a spare Android phone when you
+      want it finding jobs around the clock.</p>
+    <div class="two">
+      <div class="panel">
+        <h3>One PC</h3>
+        <p class="who">Windows, macOS or Linux. Finds jobs while the PC is on.</p>
+        <ul>
+          <li>Install Python and llama.cpp</li>
+          <li>Download one 2.8 GB model</li>
+          <li>Fill in your Gmail and a line about yourself</li>
+        </ul>
+<pre>git clone https://github.com/mmhfn1/station.git
+cd station
+python station.py serve</pre>
+      </div>
+      <div class="panel">
+        <h3>Phone plus PC</h3>
+        <p class="who">A spare Android phone stays on, plugged in, all day.</p>
+        <ul>
+          <li>Termux runs Station and the model on the phone</li>
+          <li>Tailscale links it privately to your PC</li>
+          <li>The PC joins whenever it's on to write CVs</li>
+        </ul>
+<pre>pkg install python git llama-cpp
+git clone https://github.com/mmhfn1/station.git ~/station
+python station.py serve</pre>
+      </div>
+    </div>
+    <p class="fine" style="margin-top:20px">The <a href="https://github.com/mmhfn1/station#choose-a-setup">full guide</a>
+      covers every step, with a check at the end of each one.</p>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <ul class="facts">
+      <li><b>Yours to keep</b><span>One SQLite file on your own machine. No account, no cloud, no telemetry.</span></li>
+      <li><b>Nothing to install</b><span>Python's standard library only. The model runs in llama.cpp; CVs come from
+        career-ops through Claude Code.</span></li>
+      <li><b>Watches itself</b><span>A Server page shows CPU, temperatures, battery and what the model is doing,
+        and it pauses when the phone runs hot.</span></li>
+    </ul>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <p>Station is MIT licensed. It builds on <a href="https://github.com/career-ops-hq/career-ops">career-ops</a>,
+      <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>,
+      <a href="https://huggingface.co/google/gemma-4-E2B-it">Gemma 4 E2B</a> and
+      <a href="https://docs.anthropic.com/en/docs/claude-code">Claude Code</a>; each keeps its own licence and terms.</p>
+    <p>Company names on this page are made up.</p>
+  </div>
+</footer>
+
+<script>
+// One moment: a fresh job gets its score and the pill glides to Strong match. Still under reduced motion.
+(() => {
+  const tabs = document.getElementById('tabs'), pill = document.getElementById('pill');
+  const place = k => {
+    const t = tabs.querySelector(`[data-k="${k}"]`);
+    tabs.querySelectorAll('span').forEach(s => s.classList.toggle('on', s === t));
+    pill.style.width = t.offsetWidth + 'px'; pill.style.transform = `translateX(${t.offsetLeft - 3}px)`;
+  };
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const done = () => {
+    const f = document.getElementById('fresh');
+    f.classList.add('scored');
+    document.getElementById('fresh-score').textContent = '4.6';
+    document.getElementById('fresh-s').innerHTML = 'Pre 4.6, sponsorship offered <span class="chip ok">New</span>';
+    document.getElementById('n-g').textContent = '5'; document.getElementById('n-w').textContent = '0';
+    place('g');
+  };
+  if (still) { done(); return; }
+  place('w');
+  document.getElementById('fresh').classList.add('lift');
+  setTimeout(done, 1600);
+  addEventListener('resize', () => place(tabs.querySelector('.on').dataset.k));
+})();
+</script>
+</body>
+</html>
