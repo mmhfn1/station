@@ -1,5 +1,5 @@
 """Self-check for station.py. Run: python test_station.py"""
-import json, os, tempfile, threading, time, urllib.error, urllib.request
+import json, os, re, tempfile, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import station
 station.liveness = lambda j: "open"  # tests never reach LinkedIn
@@ -823,14 +823,17 @@ assert station.salary_like({"lo": 45000, "hi": 55000, "per": "year"}) and statio
 jp_ = station.render(c, "/jobs")
 assert 'id=jq' in jp_ and 'data-q="' in jp_ and "<p class=hits id=hits hidden></p>" in jp_ and "data-k=orange" in jp_
 assert jp_.index("<p class=hits") < jp_.index("<section class=list")
-# --- newest first unless asked; "CV ready" holds only CVs still to send
+# --- newest first unless asked; "CV ready" holds CVs still to send and those on the way
 assert jp_ == station.render(c, "/jobs", {"sort": "date"}) and 'href="/jobs?sort=score"' in jp_ and 'href="/jobs?" class=on' in jp_
-for i, extra in (("cvA", {}), ("cvB", {"applied_at": 5}), ("cvC", {"applied_at": 5, "outcome": "rejected"}), ("cvD", {"closed_at": 5})):
+for i, extra in (("cvA", {}), ("cvB", {"applied_at": 5}), ("cvC", {"applied_at": 5, "outcome": "rejected"}), ("cvD", {"closed_at": 5}),
+                 ("cvE", {"go_status": "requested"}), ("cvF", {"go_status": "running"}), ("cvG", {"go_status": "error"})):
     row = {"id": i, "title": i, "company": "Co", "location": "Leeds", "seen_at": station.now(), "co_status": "scored", "co_verdict": "PASS",
            "co_score": 4, "go_status": "done", **extra}
     c.execute(f"insert into jobs({','.join(row)}) values({','.join('?' * len(row))})", list(row.values()))
-cv_ = station.render(c, "/jobs").split("data-b=cv hidden>")[1].split("</section>")[0]
-assert 'data-id="cvA"' in cv_ and not any(f'data-id="{i}"' in cv_ for i in ("cvB", "cvC", "cvD"))
+page_ = station.render(c, "/jobs")
+cv_ = page_.split("data-b=cv hidden>")[1].split("</section>")[0]
+assert set(re.findall(r'data-id="(cv.)"', cv_)) == {"cvA", "cvE", "cvF"} and "CV queued" in cv_, cv_
+assert "to send, 2 on the way" in page_
 c.execute("delete from jobs where id like 'cv_'")
 # --- public door: only Cloudflare-signed logins by the owner, and no worker or notification routes
 import access, base64, hashlib

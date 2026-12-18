@@ -39,7 +39,7 @@ on your own machine.
 - Strong match
 - Applied
 - Rejected
-- CV ready
+- CV ready, including CVs queued or being written
 - Closed
 - Borderline, weak or waiting, kept out of the way
 

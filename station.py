@@ -2619,17 +2619,19 @@ def jobs_section(c, f=None, by_date=True):
     for r in rows:
         k = bucket(r)
         groups["wait" if k in ("co", "new") else k].append(r)
-    # CVs still to send: a view across buckets, without jobs you've applied to or that are closed
-    groups["cv"] = [r for r in rows if r["go_status"] == "done" and bucket(r) not in ("applied", "rejected", "closed")]
+    # CVs still to send, and those queued or being written: a view across buckets, without jobs you've applied to or that are closed
+    groups["cv"] = [r for r in rows if r["go_status"] in ("done", "requested", "running") and bucket(r) not in ("applied", "rejected", "closed")]
     for g in groups.values():
         g.sort(key=(lambda r: (-(r["applied_at"] or r["seen_at"]), -(final_score(r) or 0))) if by_date
                else (lambda r: (-(final_score(r) or 0), -r["seen_at"])))
+    ready = sum(r["go_status"] == "done" for r in groups["cv"])
+    making = len(groups["cv"]) - ready
     scored = [r["co_score"] for r in rows if r["co_status"] == "scored" and r["co_score"] is not None]
     new_strong = sum(r["seen_at"] >= now() - DAY for r in groups["green"])
     q = html.escape(urllib.parse.urlencode(f))
     tiles = [(len(groups["green"]), "strong matches", "green", f"{new_strong} new in the last day", "#green"),
              (len(groups["applied"]), "applied", "", "waiting on replies", "#applied"),
-             (len(groups["cv"]), "CVs ready", "", "to send", "#cv"),
+             (ready, "CVs ready", "", "to send" + (f", {making} on the way" if making else ""), "#cv"),
              (sum(r["seen_at"] >= now() - DAY for r in rows), "new in the last day", "", f"{len(rows)} in 30 days",
               f"/jobs?{q}{'&amp;' if q else ''}sort=date#green"),
              (f"{sum(scored) / len(scored):.1f}" if scored else "–", "avg career-ops score", "", "", ""),
@@ -2653,7 +2655,7 @@ def jobs_section(c, f=None, by_date=True):
             + (' class=on aria-current=true' if d == by_date else "") + f'>{l}</a>' for d, l in ((True, "date"), (False, "score")))
         + "</span></div>")
     empty = {"green": "No strong matches here.", "applied": "No applications yet. Mark a job as applied from its details.",
-             "rejected": "No rejections. Applications move here when a company's reply says no.", "closed": "No closed jobs.", "cv": "No CVs waiting to be sent. Use Create CV + cover letter on a scored job."}
+             "rejected": "No rejections. Applications move here when a company's reply says no.", "closed": "No closed jobs.", "cv": "No CVs queued or waiting to be sent. Use Create CV + cover letter on a scored job."}
     for k, _ in TOP:
         out.append(f"<section class=list data-b={k} hidden>{job_list(groups[k], empty[k], by_date)}</section>")
     for k, l in LOW:
