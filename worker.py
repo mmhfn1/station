@@ -65,8 +65,16 @@ def api(path, data=None, raw=None):
     req = urllib.request.Request(STATION + path, data=body, headers={
         "Authorization": f"Bearer {TOKEN}",
         "Content-Type": "application/octet-stream" if raw is not None else "application/json"})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return json.load(r)
+    for left in (3, 2, 1, 0):  # a server restart must not lose a CV run that is nearly done; every route is safe to repeat
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return json.load(r)
+        except urllib.error.HTTPError:
+            raise  # the server answered: asking again won't change that
+        except OSError:
+            if not left:
+                raise
+            time.sleep(5)
 
 
 def claude(prompt, extra, timeout, watch=None):

@@ -888,6 +888,16 @@ pub.shutdown(); pub.server_close(); prv.shutdown(); prv.server_close()
 # --- PC worker: career-ops' own pipeline, only this run's files, and no letter means not done
 os.environ.update(STATION_URL="http://x", WORKER_TOKEN="t0ken", CLAUDE_OFF="", CV_BUILDER="")
 import worker
+import io, unittest.mock as um
+with um.patch.object(worker.time, "sleep"), um.patch.object(worker.urllib.request, "urlopen") as uo:
+    uo.side_effect = [urllib.error.URLError("refused"), io.StringIO('{"ok": 1}')]  # the server restarts mid-run
+    assert worker.api("/api/go", {}) == {"ok": 1} and uo.call_count == 2
+    uo.reset_mock(); uo.side_effect = urllib.error.HTTPError("", 401, "", {}, None)
+    try:
+        worker.api("/api/go", {})
+        raise AssertionError("a refusal must be reported")
+    except urllib.error.HTTPError:
+        assert uo.call_count == 1
 worker.CO = os.path.join(tmp, "co")
 for d in ("output", "reports"):
     os.makedirs(os.path.join(worker.CO, d))
