@@ -6,6 +6,7 @@ security.py
 vision.py
 cam.py
 test_extras.py
+cv_builder.py
 
 # Secrets and personal settings
 .env

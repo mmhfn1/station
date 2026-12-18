@@ -7,7 +7,7 @@ Standard library only, so it runs on Termux with just `pkg install python`.
 """
 import base64, io, zipfile, email, email.header, email.utils, html, imaplib, json, os, re, sqlite3, sys, time
 import socket, threading, urllib.error, urllib.parse, urllib.request
-import importlib, monitor
+import access, importlib, monitor
 socket.setdefaulttimeout(60)
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -34,6 +34,12 @@ create table if not exists jobs(
   go_status text, go_at integer, go_note text, files text, co_why text, closed_at integer);
 create table if not exists llm_calls(
   at integer, ok integer, ms integer, prompt_n integer, prompt_ms real, gen_n integer, gen_ms real, err text);
+create table if not exists claude_use(
+  at integer, source text, model text, calls integer, input integer, cache_write integer, cache_read integer, output integer,
+  usd real, primary key(at, source, model));
+create table if not exists claude_runs(
+  id text primary key, at integer, secs integer, model text, task text, job text, calls integer, input integer,
+  cache_write integer, cache_read integer, output integer, usd real);
 create table if not exists samples(at integer primary key, data text);
 create table if not exists events(at integer, kind text, detail text);
 create table if not exists daily(day text, kind text, data text, at integer, primary key(day, kind));
@@ -55,6 +61,14 @@ def env(key, default=None):
     return os.environ.get(key) or default
 
 
+VIEW = threading.local()  # .public is set while answering a visitor who came through the tunnel
+
+
+def private_extras():
+    """Page modules that never leave the private network (PRIVATE_EXTRAS in .env)."""
+    return [n.strip() for n in (env("PRIVATE_EXTRAS") or "").split(",") if n.strip()]
+
+
 def extras():
     """Optional page modules listed in EXTRAS in .env (comma-separated module names next to this file).
     Each may define: TAB = (position, path, title), SCHEMA, render(c, q) -> (title, chips, body), start(),
@@ -62,7 +76,14 @@ def extras():
     form(handler, c, u, data) -> True if handled (a parsed POST), NET = ((name, every_seconds, step(c)), ...),
     daily(c) (once-a-day model work), problems(c, since), owns(problem), quiet(problems), status(health),
     digest(c, since), cli(cmd, c)."""
-    return [importlib.import_module(n.strip()) for n in (env("EXTRAS") or "").split(",") if n.strip()]
+    hide = private_extras() if getattr(VIEW, "public", False) else []
+    return [importlib.import_module(n.strip()) for n in (env("EXTRAS") or "").split(",") if n.strip() and n.strip() not in hide]
+
+
+def hidden(text):
+    """True if this line belongs to a private page and the visitor came through the tunnel."""
+    return getattr(VIEW, "public", False) and any(
+        m.owns(text) for m in map(importlib.import_module, private_extras()) if hasattr(m, "owns"))
 
 
 def hooks(name, *args):
@@ -80,7 +101,7 @@ def db():
         if hasattr(m, "SCHEMA"):
             c.executescript(m.SCHEMA)
     for col in ("co_why text", "closed_at integer", "applied_at integer", "outcome text", "outcome_at integer",
-                "rounds integer", "go_step integer", "go_detail text", "salary text", "llm_calls:task text", "gone_at integer", "checked_at integer", "source text", "alerted_at integer", "skills text", "pay text"):
+                "rounds integer", "go_step integer", "go_detail text", "salary text", "llm_calls:task text", "gone_at integer", "checked_at integer", "source text", "alerted_at integer", "skills text", "pay text", "go_usd real"):
         tbl, col = col.split(":") if ":" in col else ("jobs", col)  # columns added after the first deploy
         try:
             c.execute(f"alter table {tbl} add column {col}")
@@ -1778,6 +1799,21 @@ def salary_answers(c, budget=600):
     return f"{n} answers written, {len(rows) - n} to go"
 
 
+def save_usage(c, d):
+    """Claude's token counts from the PC worker, replacing everything from d["since"] on."""
+    c.execute("begin")
+    try:
+        c.execute("delete from claude_use where at>=?", (d["since"],))
+        c.executemany("insert into claude_use(source, model, at, calls, input, cache_write, cache_read, output, usd) "
+                      "values(?,?,?,?,?,?,?,?,?)", [(s, m, at, *n) for at, s, m, *n in d["rows"]])
+        c.executemany("insert or replace into claude_runs values(?,?,?,?,?,?,?,?,?,?,?,?)", d["runs"])
+        meta(c, "claude_seen", {"at": now(), "off": bool(d.get("off")), "cv_limit": d.get("cv_limit"), "score_limit": d.get("score_limit")})
+        c.execute("commit")
+    except Exception:
+        c.execute("rollback")
+        raise
+
+
 GEMMA_SPEED = "6-7 tokens/s writing, ~30 tokens/s reading on 2 cores (more threads measured slower)"
 
 
@@ -1794,7 +1830,7 @@ def gemma_status(c):
                                "pre_verdict is null and closed_at is null").fetchone()[0]}
     each = sum(sal) / len(sal) / 1000 if sal else 25
     busy = sum(r["ms"] for r in hour) / 36000
-    kinds = Counter(re.sub(r" (for|at|from) .*", "", r["task"] or "other") for r in hour)
+    kinds = Counter(monitor.task_kind(r["task"]) for r in hour)
     said = []
     said.append(f"Now: {cur['task']} ({now() - cur['at']} s in)." if cur else "Idle right now.")
     if q["salary"]:
@@ -1976,8 +2012,8 @@ def save_go(c, d):
         return False
     files = [os.path.basename(f) for f in d.get("files") or []]
     step = d.get("step") if d["status"] == "running" else None  # progress only means something mid-run
-    c.execute("update jobs set go_status=?, go_note=?, files=coalesce(?, files), go_step=?, go_detail=? where id=?",
-              (d["status"], str(d.get("note", ""))[:1000], json.dumps(files) if files else None,
+    c.execute("update jobs set go_usd=coalesce(?, go_usd), go_status=?, go_note=?, files=coalesce(?, files), go_step=?, go_detail=? where id=?",
+              (d.get("usd"), d["status"], str(d.get("note", ""))[:1000], json.dumps(files) if files else None,
                int(step) if step else None, str(d.get("detail") or "")[:200] or None, str(d.get("id"))))
     return True
 
@@ -2376,6 +2412,8 @@ def go_progress(j):
     det = (j["go_detail"] or "") if st == "running" else "Waiting for your PC to pick it up (it checks every minute while you're logged in)." \
         if st == "requested" else ""
     live = " data-live" if st in ("requested", "running") else ""
+    if st == "done" and j["go_usd"] is not None:
+        det = f"This run used ${j['go_usd']:.2f} of Claude at API prices."
     return f'<ol class=steps{live}>{segs}</ol>' + (f'<p class=muted>{html.escape(det)}</p>' if det else "")
 
 
@@ -2573,7 +2611,7 @@ TOP = (("green", "Strong match"), ("applied", "Applied"), ("rejected", "Rejected
 LOW = (("orange", "Borderline"), ("red", "Weak / filtered"), ("wait", "Awaiting analysis"))
 
 
-def jobs_section(c, f=None, by_date=False):
+def jobs_section(c, f=None, by_date=True):
     f = f or {}
     rows = [r for r in c.execute("select * from jobs where (seen_at>=? or applied_at is not null) and "
                                  "coalesce(go_status,'')!='hidden'", (now() - 30 * DAY,)).fetchall() if in_focus(r, f)]
@@ -2581,7 +2619,8 @@ def jobs_section(c, f=None, by_date=False):
     for r in rows:
         k = bucket(r)
         groups["wait" if k in ("co", "new") else k].append(r)
-    groups["cv"] = [r for r in rows if r["go_status"] == "done"]  # a view across buckets, not a bucket
+    # CVs still to send: a view across buckets, without jobs you've applied to or that are closed
+    groups["cv"] = [r for r in rows if r["go_status"] == "done" and bucket(r) not in ("applied", "rejected", "closed")]
     for g in groups.values():
         g.sort(key=(lambda r: (-(r["applied_at"] or r["seen_at"]), -(final_score(r) or 0))) if by_date
                else (lambda r: (-(final_score(r) or 0), -r["seen_at"])))
@@ -2590,7 +2629,7 @@ def jobs_section(c, f=None, by_date=False):
     q = html.escape(urllib.parse.urlencode(f))
     tiles = [(len(groups["green"]), "strong matches", "green", f"{new_strong} new in the last day", "#green"),
              (len(groups["applied"]), "applied", "", "waiting on replies", "#applied"),
-             (sum(r["go_status"] == "done" for r in rows), "CVs ready", "", "", "#cv"),
+             (len(groups["cv"]), "CVs ready", "", "to send", "#cv"),
              (sum(r["seen_at"] >= now() - DAY for r in rows), "new in the last day", "", f"{len(rows)} in 30 days",
               f"/jobs?{q}{'&amp;' if q else ''}sort=date#green"),
              (f"{sum(scored) / len(scored):.1f}" if scored else "–", "avg career-ops score", "", "", ""),
@@ -2610,11 +2649,11 @@ def jobs_section(c, f=None, by_date=False):
           '<path d="M20 20l-4-4" stroke=currentColor stroke-width=2 stroke-linecap=round /></svg></button>'
           '<input type=search id=jq placeholder="Search companies, roles, places" aria-label="Search jobs" autocomplete=off></div>'
           '<span class=sort>Sort by ' + "".join(
-            f'<a href="/jobs?{html.escape(urllib.parse.urlencode({**f, **({"sort": "date"} if d else {})}))}"'
-            + (' class=on aria-current=true' if d == by_date else "") + f'>{l}</a>' for d, l in ((False, "score"), (True, "date")))
+            f'<a href="/jobs?{html.escape(urllib.parse.urlencode({**f, **({} if d else {"sort": "score"})}))}"'
+            + (' class=on aria-current=true' if d == by_date else "") + f'>{l}</a>' for d, l in ((True, "date"), (False, "score")))
         + "</span></div>")
     empty = {"green": "No strong matches here.", "applied": "No applications yet. Mark a job as applied from its details.",
-             "rejected": "No rejections. Applications move here when a company's reply says no.", "closed": "No closed jobs.", "cv": "No CVs made yet. Use Create CV + cover letter on a scored job."}
+             "rejected": "No rejections. Applications move here when a company's reply says no.", "closed": "No closed jobs.", "cv": "No CVs waiting to be sent. Use Create CV + cover letter on a scored job."}
     for k, _ in TOP:
         out.append(f"<section class=list data-b={k} hidden>{job_list(groups[k], empty[k], by_date)}</section>")
     for k, l in LOW:
@@ -2791,8 +2830,8 @@ def render(c, path="/", q=None):
     if path == "/server":
         return page(path, "Server", chip("connecting…"), SERVER_BODY, c)
     if path == "/jobs":
-        return page(path, "Jobs", jobs_chips(c), jobs_section(c, focus_of(q), q.get("sort") == "date"), c)
-    return page("/jobs", "Jobs", jobs_chips(c), jobs_section(c, focus_of(q), q.get("sort") == "date"), c)  # the start page
+        return page(path, "Jobs", jobs_chips(c), jobs_section(c, focus_of(q), q.get("sort") != "score"), c)
+    return page("/jobs", "Jobs", jobs_chips(c), jobs_section(c, focus_of(q), q.get("sort") != "score"), c)  # the start page
 
 
 # ---------- web server ----------
@@ -2815,7 +2854,7 @@ class Handler(BaseHTTPRequestHandler):
         path = os.path.join(folder, os.path.basename(name))  # basename: no path tricks
         if not name or not os.path.isfile(path):
             return self.send(404, "Not found")
-        self.send(200, open(path, "rb").read(), ctype, {"Cache-Control": "max-age=86400"})
+        self.send(200, open(path, "rb").read(), ctype, {"Cache-Control": "private, max-age=86400"})
 
     def mjpeg(self, jpgs):
         """Send JPEGs as an MJPEG stream (browsers play it in an <img>)."""
@@ -2849,7 +2888,7 @@ class Handler(BaseHTTPRequestHandler):
                 frag = job_detail(c, urllib.parse.unquote(u.path[5:]))
                 return self.send(200 if frag else 404, frag or "Not found")
             if u.path == "/api/stats":
-                return self.send(200, json.dumps({**monitor.snapshot(c), "gemma": gemma_status(c), "sources": sources_status(c),
+                return self.send(200, json.dumps({**monitor.snapshot(c), "gemma": gemma_status(c), "claude_seen": meta(c, "claude_seen"), "sources": sources_status(c),
                                   "calib": {k: v for k, v in (meta(c, "calib") or {}).items() if k != "live"} | {
                                       "table": ((meta(c, "calib") or {}).get("live") or {}).get("table", [])}, "li": li_gate()}), "application/json",
                                  {"Cache-Control": "no-store"})
@@ -2924,11 +2963,11 @@ class Handler(BaseHTTPRequestHandler):
             for m in extras():
                 if hasattr(m, "form") and m.form(self, c, u, data):
                     return
-            if u.path in ("/api/score", "/api/go", "/api/adzuna", "/api/linkedin"):
+            if u.path in ("/api/score", "/api/go", "/api/adzuna", "/api/linkedin", "/api/usage"):
                 if not self.worker_ok():
                     return self.send(401, "Unauthorized")
                 {"/api/score": save_score, "/api/go": save_go, "/api/adzuna": save_adzuna,
-                 "/api/linkedin": save_linkedin}[u.path](c, data)
+                 "/api/linkedin": save_linkedin, "/api/usage": save_usage}[u.path](c, data)
                 return self.send(200, "{}", "application/json")
         self.send(404, "Not found")
 
@@ -2948,6 +2987,7 @@ def serve():
     if env("LLM_URL"):
         threading.Thread(target=gemma_loop, daemon=True).start()
     threading.Thread(target=net_loop, daemon=True).start()
+    threading.Thread(target=serve_public, daemon=True).start()
     with open(os.path.join(HOME, "serve.pid"), "w") as f:  # for the cron watchdog
         f.write(str(os.getpid()))
     while True:
@@ -2966,6 +3006,41 @@ def serve():
         print("listener lost, rebinding", flush=True)
         threading.Thread(target=server.shutdown, daemon=True).start()
         server.server_close()
+
+
+class PublicHandler(Handler):
+    """Station through the Cloudflare tunnel: every request needs the owner's login, private pages don't exist, and the
+    PC worker's and notification routes stay on the private network."""
+    def guarded(self, answer, closed):
+        path = urllib.parse.urlparse(self.path).path
+        if not access.allowed(self.headers.get("Cf-Access-Jwt-Assertion")):
+            return self.send(403, "Not signed in")
+        if closed(path):
+            return self.send(404, "Not found")
+        VIEW.public = True
+        try:
+            answer()
+        finally:
+            VIEW.public = False
+
+    def do_GET(self):
+        self.guarded(super().do_GET, lambda p: p == "/api/work")
+
+    def do_POST(self):
+        self.guarded(super().do_POST, lambda p: p == "/notify" or p.startswith("/api/"))
+
+    def end_headers(self):
+        for k, v in (("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin")):
+            self.send_header(k, v)
+        if not any(h.lower().startswith(b"cache-control") for h in getattr(self, "_headers_buffer", [])):
+            self.send_header("Cache-Control", "private, no-store")
+        super().end_headers()
+
+
+def serve_public():
+    """The tunnel's own door, on this device only. Stays shut until the Cloudflare login is configured."""
+    if env("PUBLIC_PORT") and all(access.settings()):
+        ThreadingHTTPServer(("127.0.0.1", int(env("PUBLIC_PORT"))), PublicHandler).serve_forever()
 
 
 def listening(host, port):
@@ -3156,6 +3231,7 @@ a.al{text-decoration:none}a.al:hover b{text-decoration:underline}
 @media (max-width:560px){nav{gap:2px;padding:8px 4px}nav a{padding:6px 9px;font-size:14px}
  .sbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.sbar a{white-space:nowrap}}
 .tbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.sort{margin-left:auto;font-size:13px;color:var(--muted);display:flex;gap:8px}.sort a{color:var(--muted)}.sort a.on{color:var(--fg);font-weight:600;text-decoration:none}
+.big{font-size:22px;font-variant-numeric:tabular-nums}.tw{overflow-x:auto}.tw .num{white-space:nowrap}#tokens{margin-bottom:12px}#tokens td:first-child{min-width:104px}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font-size:13px}.kv span:nth-child(odd){color:var(--muted)}
 .core{display:grid;grid-template-columns:44px 1fr 96px;gap:8px;align-items:center;font-size:12px;margin:3px 0}
 .core .ht{position:relative}.core .ht b{position:absolute;top:-2px;width:2px;height:14px;background:var(--fg)}
@@ -3164,7 +3240,7 @@ a.al{text-decoration:none}a.al:hover b{text-decoration:underline}
  padding:4px 8px;font-size:12px;display:none;white-space:nowrap;z-index:9}.cw{position:relative}.num{text-align:right;font-variant-numeric:tabular-nums}
 </style></head><body>"""
 
-SERVER_BODY = """<div class=gemma id=gemma></div><div class=tiles id=tiles></div><div class=grid2 id=cards></div>
+SERVER_BODY = """<div class=gemma id=gemma></div><div class=grid2 id=tokens></div><div class=tiles id=tiles></div><div class=grid2 id=cards></div>
 <details><summary>What Android does not let an app read (no root)</summary><p class=muted>Overall CPU
 utilisation and load average (/proc/stat, /proc/loadavg), GPU utilisation, clocks and per-process GPU use (kgsl), network
 throughput, interfaces and connections (/proc/net, /sys/class/net), disk read/write, IOPS and latency (/proc/diskstats),
@@ -3199,10 +3275,39 @@ document.addEventListener('mousemove',e=>{const cw=e.target.closest&&e.target.cl
 const card=(title,body,cls='')=>`<div class="card ${cls}"><h3>${title}</h3>${body}</div>`;
 const kv=o=>'<div class=kv>'+Object.entries(o).map(([k,v])=>`<span>${E(k)}</span><span>${E(v??'–')}</span>`).join('')+'</div>';
 const bar=(label,v,max,txt)=>`<div class=hb><span class=hl>${E(label)}</span><span class=ht><i style="width:${max?Math.min(100,100*v/max):0}%"></i></span><span class=hv>${E(txt)}</span></div>`;
+const n0=v=>v==null?'–':v>=1e9?(v/1e9).toFixed(2)+' B':v>=1e6?(v/1e6).toFixed(1)+' M':v>=1e4?(v/1e3).toFixed(0)+'k':Number(v).toLocaleString('en-GB');
+const usd=v=>'$'+(v||0).toFixed(2), ago=t=>{const s=Math.max(0,Date.now()/1000-t);return s<90?Math.round(s)+' s ago':s<5400?Math.round(s/60)+' min ago':dur(s)+' ago'};
+const tbl=(head,rows)=>`<div class=tw><table><tr>${head.map((h,i)=>`<th${i?' class=num':''}>${h}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map((v,i)=>`<td${i?' class=num':''}>${E(v)}</td>`).join('')}</tr>`).join('')||'<tr><td class=muted>Nothing yet.</td></tr>'}</table></div>`;
+function tokenCards(d,open){ // Gemma counts its own calls; Claude's come from the PC worker every 20 s
+  const T=d.tokens,g=T.gemma,k=T.claude,seen=d.claude_seen,hrs=T.hours,now=d.gemma&&d.gemma.now,
+  slot=(d.now.llama.slots||[]).find(x=>x.busy),W=[['5h','5 hours'],['24h','24 hours'],['7d','7 days'],['all','all recorded']],
+  more=(id,label,body)=>`<details data-k=${id}${open.has(id)?' open':''}><summary>${label}</summary>${body}</details>`;
+  hover('gtok',hrs,[['read',g.hourly.map(h=>h[0])],['written',g.hourly.map(h=>h[1])]],'');
+  hover('ctok',hrs,[['job workflow',k.hourly.map(h=>h[0]/1000)],['your own chats',k.hourly.map(h=>h[1]/1000)]],'k');
+  const w=k.workflow['5h'],o=k.chats['5h'],share=w.usd+o.usd?100*w.usd/(w.usd+o.usd):0,late=seen&&Date.now()/1000-seen.at>120;
+  return card('Gemma tokens <span class=muted>· runs on this server, free</span>',
+    `<p><b class=big>${n0(g['5h'].read+g['5h'].written)}</b> in the last 5 hours · ${now&&now.task?`<span class=ok>working</span>: ${E(now.task)}${slot?`, ${slot.tokens} of ${slot.n_ctx} tokens of memory in use`:''}`:'idle'}</p>`+
+    tbl(['','calls','failed','read','written','total','busy'],W.map(([i,l])=>[l,n0(g[i].calls),n0(g[i].failed),n0(g[i].read),n0(g[i].written),n0(g[i].read+g[i].written),dur(g[i].ms/1000)]))+
+    '<p class=muted>Tokens per hour, last 24 hours</p>'+line('gtok',hrs,charts.gtok.series,'',90)+
+    more('gkind','By task, last 24 hours',tbl(['task','calls','read','written','per call','speed'],g.tasks.map(t=>[t.task,t.calls,n0(t.read),n0(t.written),n0(Math.round((t.read+t.written)/t.calls)),t.tps?f1(t.tps)+' tok/s':'–'])))+
+    more('glast','Latest calls',tbl(['task','when','read','written','took'],d.llm.recent.slice(0,10).map(r=>[r.task||'–',hm(r.at),n0(r.prompt_n),n0(r.gen_n),(r.ms/1000).toFixed(0)+' s'+(r.ok?'':' · '+r.err)])))+
+    '<p class=muted>Read counts only text Gemma had to process; a repeated prompt start is reused and not counted.</p>')+
+  card('Claude tokens <span class=muted>· your subscription, counted on the PC</span>',
+    (seen?`<p><b class=big>${n0(w.total)}</b> by the job workflow in the last 5 hours, ${usd(w.usd)} · ${seen.off?'<span class=ok>workflow calls are switched off</span>':'workflow calls are on'}<br><span class=muted>That is ${share<.05&&w.usd?'under 0.1':f1(share)}% of this PC's Claude use by value; your own chats used ${n0(o.total)} tokens, ${usd(o.usd)}. <span class="${late?'warn':''}">Updated ${ago(seen.at)}${late?': is the PC on?':''}</span></span></p>`:'<p class=muted>Waiting for the first report from the PC.</p>')+
+    (seen&&seen.cv_limit?'<p class=muted>CV + cover letter runs, each with its own limit</p>'+(k.cvs.map(j=>bar(j.name,j.usd,seen.cv_limit,`${usd(j.usd)} of ${usd(seen.cv_limit)}`)).join('')||'<p class=muted>None since the limit was added.</p>')+
+      '<p class=muted>Job scoring, last 5 hours</p>'+bar('all scoring',k.scoring,seen.score_limit,`${usd(k.scoring)} of ${usd(seen.score_limit)}`):'')+
+    tbl(['job workflow','calls','input','cache write','cache read','output','value'],W.map(([i,l])=>[l,n0(k.workflow[i].calls),n0(k.workflow[i].input),n0(k.workflow[i].cache_write),n0(k.workflow[i].cache_read),n0(k.workflow[i].output),usd(k.workflow[i].usd)]))+
+    tbl(['your own chats','calls','input','cache write','cache read','output','value'],W.map(([i,l])=>[l,n0(k.chats[i].calls),n0(k.chats[i].input),n0(k.chats[i].cache_write),n0(k.chats[i].cache_read),n0(k.chats[i].output),usd(k.chats[i].usd)]))+
+    '<p class=muted>Thousands of tokens per hour, last 24 hours</p>'+line('ctok',hrs,charts.ctok.series,'k',90)+
+    more('ckind','Workflow by task, last 7 days',tbl(['task','runs','input','output','value','per run'],k.tasks.map(t=>[t.task,t.runs,n0(t.read),n0(t.output),usd(t.usd),usd(t.usd/t.runs)])))+
+    more('cmodel','By model, last 24 hours',tbl(['model','used by','calls','tokens','value'],k.models.map(m=>[m.model,{workflow:'job workflow',chats:'your own chats'}[m.source]||m.source,n0(m.calls),n0(m.total),usd(m.usd)])))+
+    more('clast','Latest workflow runs',tbl(['run','when','calls','input','output','took','value'],k.runs.map(r=>[r.task+(r.job?': '+r.job:''),new Date(r.at*1000).toLocaleString([], {weekday:'short',hour:'2-digit',minute:'2-digit'}),r.calls,n0(r.input+r.cache_write+r.cache_read),n0(r.output),r.secs+' s',usd(r.usd)])))+
+    '<p class=muted>Value is what the tokens would cost at API prices. You pay by subscription; Anthropic does not give the PC your usage percentage, so compare with Usage in the Claude app.</p>');
+}
 async function tick(){
   const chips=(a,live)=>$('chips').innerHTML=(live?'<span class="chip live"><i></i>Live · every 3 s</span>'+a.map(x=>`<span class=chip>${E(x)}</span>`).join(''):'<span class="chip bad">'+E(a[0])+'</span>');
   let d;try{d=await (await fetch('/api/stats',{cache:'no-store'})).json()}catch(e){chips(['Dashboard not answering']);return}
-  const openD=new Set([...document.querySelectorAll('#cards details[open]')].map(x=>x.dataset.k));
+  const openD=new Set([...document.querySelectorAll('#cards details[open],#tokens details[open]')].map(x=>x.dataset.k));
   const s=d.now;if(!s){chips(['First sample in a few seconds…']);return}
   const b=d.slow.battery||{},p=d.slow.ping||{},m=s.mem,lm=s.llama,mt=lm.metrics||{},L=d.llm,M=d.model,I=d.info;
   chips([I.model||'Phone',`Android ${I.android||''}`,I.soc||'',`up ${dur(d.uptime)}`],true);
@@ -3230,6 +3335,7 @@ async function tick(){
   hover('dping',dts,[['ping',D.map(r=>r.ping)],['battery power',D.map(r=>r.watts)]],'');
   const G=d.gemma||{recent:[],summary:''};
   $('gemma').innerHTML=`<b>What Gemma is doing now ${G.now&&G.now.task?'<span class=ok>· working</span>':'<span class=muted>· idle</span>'}</b> ${E(G.summary)}<div class=muted>Speed limit: ${E(G.speed)}. Recent: ${G.recent.slice(0,3).map(r=>E(r.task||'earlier call')+' ('+(r.ms/1000).toFixed(0)+' s'+(r.ok?'':', '+E(r.err||'failed'))+')').join(' · ')}</div>`;
+  $('tokens').innerHTML=tokenCards(d,openD);
   $('cards').innerHTML=[
     card('CPU use, last 10 min',line('cpu',ts,charts.cpu.series,'%')),
     card('Temperatures, last 10 min',line('temp',ts,charts.temp.series,'°C')),
@@ -3307,8 +3413,8 @@ if(!o.quiet){if(!dlg.open){dlg.innerHTML=shell(a);shown=morph(a,()=>dlg.showModa
 const u=new URL(location);u.searchParams.set('job',id);history.replaceState(null,'',u);
 let r;try{r=await fetch('/job/'+encodeURIComponent(id))}catch(e){return}if(my!==seq)return;
 if(!r.ok){$('.skel',dlg)?.replaceWith(Object.assign(document.createElement('p'),{className:'muted',textContent:'This job is no longer here.'}));return}
-const t=await r.text();await shown;if(my!==seq||!dlg.open)return;const top=dlg.scrollTop;dlg.innerHTML=t;
-if(o.quiet)dlg.scrollTop=top;else $$('.keys,.acts,.dtabs,.dpane:not([hidden]),.warn,.wait',dlg).forEach(x=>x.classList.add('in'));wire(dlg);
+const t=await r.text();await shown;if(my!==seq||!dlg.open)return;const top=dlg.scrollTop,tab=o.quiet&&$('.dtabs button[aria-selected=true]',dlg)?.dataset.t;dlg.innerHTML=t;
+if(o.quiet)dlg.scrollTop=top;else $$('.keys,.acts,.dtabs,.dpane:not([hidden]),.warn,.wait',dlg).forEach(x=>x.classList.add('in'));wire(dlg,tab);
 clearTimeout(window.liveT);if(t.includes('data-live'))window.liveT=setTimeout(()=>{if(cur===id)open1(id,{quiet:true})},10000)}
 function closeJob(fast){if(!dlg.open)return;const a=tileOf(cur);cur=null;seq++;clearTimeout(window.liveT);
 const done=()=>{dlg.close();dlg.style.transform='';$$('article.job.sel').forEach(x=>x.classList.remove('sel'))};
@@ -3326,9 +3432,10 @@ addEventListener('pointerup',e=>{if(!drag)return;const dy=e.clientY-drag.y,v=dy/
 if(dy>110||v>.6){dlg.style.transform='translateY(100%)';setTimeout(()=>{dlg.style.transition='';closeJob(true)},240)}else dlg.style.transform=''});
 dlg.addEventListener('cancel',e=>{e.preventDefault();closeJob()});
 document.addEventListener('keydown',e=>{const a=e.target.closest&&e.target.closest('article.job');if(a&&(e.key==='Enter'||e.key===' ')){e.preventDefault();open1(a.dataset.id)}});
-function wire(host){const bar=$('.dtabs',host);if(bar){const want=sessionStorage.jtab,b=want&&$(`button[data-t=${want}]`,bar);if(b)seltab(bar,b,false);requestAnimationFrame(()=>glide(bar))}}
+// a job opens on Overview; only a refresh of the open job keeps the tab you're on
+function wire(host,want){const bar=$('.dtabs',host);if(bar){const b=want&&$(`button[data-t=${want}]`,bar);if(b)seltab(bar,b,false);requestAnimationFrame(()=>glide(bar))}}
 function seltab(bar,b,anim=true){$$('button',bar).forEach(x=>x.setAttribute('aria-selected',x===b));
-$$('.dpane',bar.parentNode).forEach(p=>{p.hidden=p.dataset.t!==b.dataset.t;if(!p.hidden&&anim)p.classList.add('in')});glide(bar);sessionStorage.jtab=b.dataset.t}
+$$('.dpane',bar.parentNode).forEach(p=>{p.hidden=p.dataset.t!==b.dataset.t;if(!p.hidden&&anim)p.classList.add('in')});glide(bar)}
 document.addEventListener('click',e=>{const b=e.target.closest('.dtabs button');if(b)seltab(b.parentNode,b)});
 // origin-aware menu: grows out of the button that opened it, above or below depending on room
 document.addEventListener('click',e=>{const m=e.target.closest('.more');$$('.menu').forEach(x=>{if(!m||x!==m.nextElementSibling){x.hidden=true;x.previousElementSibling.setAttribute('aria-expanded','false')}});
@@ -3356,7 +3463,7 @@ if(f.matches('[data-hold]')&&!f.dataset.ok)return;delete f.dataset.ok;const b=e.
 if(b&&b.classList.contains('sw')){b.setAttribute('aria-checked',b.getAttribute('aria-checked')!=='true');b.classList.add('sq');setTimeout(()=>b.classList.remove('sq'),360)}
 if(b&&b.classList.contains('prog')){b.classList.add('run');$('span',b).textContent='Sending to your PC…'}
 $$('.menu').forEach(x=>x.hidden=true);
-try{const r=await fetch(f.action,{method:'POST',body:new URLSearchParams(fd)});await refresh(await r.text())}catch(err){location.reload();return}
+try{const r=await fetch(f.action,{method:'POST',body:new URLSearchParams(fd)});await refresh(await (await fetch(location.href)).text())}catch(err){location.reload();return}
 if(cur)open1(cur,{quiet:true})});
 async function refresh(html){const d=new DOMParser().parseFromString(html,'text/html');if(!$('.jlist',d))return;VT(()=>{
 const t=$('.tiles',d);if(t&&$('.tiles'))$('.tiles').replaceWith(t);

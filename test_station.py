@@ -102,6 +102,8 @@ assert call("/api/work")[0] == 401 and call("/api/work", token="wrong")[0] == 40
 work = json.loads(call("/api/work", token="t0ken")[1])
 assert [j["id"] for j in work["score"]] == ["1"] and work["go"] == []
 assert call("/api/score", {"id": "1", "verdict": "PASS", "score": 4.1, "reason": "fits"})[0] == 401
+none = {"since": 0, "rows": [], "runs": []}
+assert call("/api/usage", none)[0] == 401 and call("/api/usage", none, "t0ken")[0] == 200
 assert call("/api/score", {"id": "1", "verdict": "PASS", "score": 4.1, "reason": "fits"}, "t0ken")[0] == 200
 assert call("/act", {"id": "1", "a": "go"}, origin="http://evil.example")[0] == 403
 station.act(c, "2", "go")  # not scored by career-ops: no CV run
@@ -176,6 +178,46 @@ c.execute("insert into llm_calls values(?,?,?,?,?,?,?,?,?)", (station.now(), 1, 
 c.execute("insert into llm_calls values(?,?,?,?,?,?,?,?,?)", (station.now(), 0, 300000, None, None, None, None, "timeout", "t"))
 st = monitor.llm_stats(c)
 assert st["calls"] == 2 and st["failed"] == 1 and st["timeouts"] == 1 and st["p50"] == 2000 and st["prompt_tps"] == 666.7
+# --- token tracker: transcripts counted once per call, sorted into workflow and chats, stored without double counting
+import usage
+root = os.path.join(tmp, "transcripts")
+iso = lambda ago: datetime.utcfromtimestamp(time.time() - ago).isoformat() + "Z"
+def said(i, model, ago, **u):
+    return json.dumps({"type": "assistant", "timestamp": iso(ago), "message": {"id": i, "model": model, "usage": u}}) + "\n"
+for folder in ("career", "mine"):
+    os.makedirs(os.path.join(root, folder))
+run_ = os.path.join(root, "career", "run1.jsonl")
+with open(run_, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"type": "user", "timestamp": iso(60), "message": {"content": "Write the cover letter\nRole: ML Engineer\nCompany: Acme\n"}}) + "\n")
+    f.write(said("a", "claude-sonnet-5-5", 40, input_tokens=1000, output_tokens=2000, cache_read_input_tokens=10_000,
+                 cache_creation_input_tokens=5000, cache_creation={"ephemeral_1h_input_tokens": 5000}))
+    f.write(said("a", "claude-sonnet-5-5", 40, input_tokens=1000, output_tokens=2000, cache_read_input_tokens=10_000,
+                 cache_creation_input_tokens=5000, cache_creation={"ephemeral_1h_input_tokens": 5000}))  # one call, two lines
+    f.write(said("s", "<synthetic>", 39, input_tokens=0, output_tokens=0))
+with open(os.path.join(root, "mine", "chat.jsonl"), "w", encoding="utf-8") as f:
+    f.write(said("b", "claude-opus-5-5", 30, input_tokens=100, output_tokens=100))
+mt_ = usage.Meter(root, "career")
+hr = time.time() - 3600
+assert mt_.spent(hr) == 0.002 + 0.02 + 0.001 + 0.02 and mt_.spent(hr, scoring=True) == 0, mt_.spent(hr)
+assert mt_.spent(time.time() - 5) == 0  # a run only pays for calls made since it started
+with open(run_, "a", encoding="utf-8") as f:
+    f.write(said("c", "claude-sonnet-5-5", 10, input_tokens=0, output_tokens=1000)[:-9])  # still being written
+mt_.spent(hr)
+assert len(mt_.calls) == 2
+try:
+    usage.Meter(root, "gone").spent(0)
+    raise AssertionError("a missing transcript folder must not read as nothing spent")
+except OSError:
+    pass
+rep = json.loads(json.dumps({**mt_.report(time.time() - 3600), "off": True}))
+assert rep["runs"][0][4:7] == ["Cover letter", "ML Engineer at Acme", 1], rep["runs"]
+station.save_usage(c, rep); station.save_usage(c, rep)  # sent twice, counted once
+tk = monitor.token_stats(c)
+assert monitor.task_kind("Pre-evaluating Data Analyst at Acme") == "Pre-evaluating jobs" and monitor.task_kind("Reading skills for X at Y") == "Reading skills"
+assert tk["claude"]["workflow"]["5h"]["total"] == 18_000 and tk["claude"]["chats"]["24h"]["total"] == 200
+assert tk["gemma"]["24h"] == {"calls": 2, "failed": 1, "read": 1000, "written": 50, "ms": 302000}
+assert sum(h[0] for h in tk["claude"]["hourly"]) == 18_000 and sum(h[0] for h in tk["gemma"]["hourly"]) == 1000
+assert tk["claude"]["tasks"][0]["runs"] == 1 and station.meta(c, "claude_seen")["off"] is True
 snap = json.loads(json.dumps(monitor.snapshot(c)))
 assert snap["now"] is None and snap["llm"]["gen_tps"] == 125.0
 assert monitor.pct([1, 2, 3, 4, 100], 99) == 100 and monitor.pct([], 50) is None
@@ -263,7 +305,9 @@ fg.shutdown(); fg.server_close()
 # --- jobs ordered by score unless asked for date; LinkedIn's "Not Applicable" seniority hidden; Jobs is the start page
 c.execute("update jobs set seniority='Not Applicable' where id='1'")
 assert "Not Applicable" not in station.job_detail(c, "1")
-assert 'class=on aria-current=true>score' in station.render(c, "/jobs") and "<h3 class=day>" not in station.render(c, "/jobs")
+by_score = station.render(c, "/jobs", {"sort": "score"})
+assert 'class=on aria-current=true>score' in by_score and "<h3 class=day>" not in by_score
+assert 'class=on aria-current=true>date' in station.render(c, "/jobs") and "<h3 class=day>" in station.render(c, "/jobs")
 assert "<h3 class=day>" in station.render(c, "/jobs", {"sort": "date"})
 assert ">Jobs</h1>" in station.render(c, "/") and 'href="/jobs" class=on' in station.render(c, "/")
 assert "rel=icon" in station.render(c, "/")
@@ -779,4 +823,96 @@ assert station.salary_like({"lo": 45000, "hi": 55000, "per": "year"}) and statio
 jp_ = station.render(c, "/jobs")
 assert 'id=jq' in jp_ and 'data-q="' in jp_ and "<p class=hits id=hits hidden></p>" in jp_ and "data-k=orange" in jp_
 assert jp_.index("<p class=hits") < jp_.index("<section class=list")
+# --- newest first unless asked; "CV ready" holds only CVs still to send
+assert jp_ == station.render(c, "/jobs", {"sort": "date"}) and 'href="/jobs?sort=score"' in jp_ and 'href="/jobs?" class=on' in jp_
+for i, extra in (("cvA", {}), ("cvB", {"applied_at": 5}), ("cvC", {"applied_at": 5, "outcome": "rejected"}), ("cvD", {"closed_at": 5})):
+    row = {"id": i, "title": i, "company": "Co", "location": "Leeds", "seen_at": station.now(), "co_status": "scored", "co_verdict": "PASS",
+           "co_score": 4, "go_status": "done", **extra}
+    c.execute(f"insert into jobs({','.join(row)}) values({','.join('?' * len(row))})", list(row.values()))
+cv_ = station.render(c, "/jobs").split("data-b=cv hidden>")[1].split("</section>")[0]
+assert 'data-id="cvA"' in cv_ and not any(f'data-id="{i}"' in cv_ for i in ("cvB", "cvC", "cvD"))
+c.execute("delete from jobs where id like 'cv_'")
+# --- public door: only Cloudflare-signed logins by the owner, and no worker or notification routes
+import access, base64, hashlib
+def prime(a):  # two fixed Mersenne primes make a throwaway test key
+    return 2 ** a - 1
+p_, q_ = prime(1279), prime(2203)
+N_, E_ = p_ * q_, 65537
+D_ = pow(E_, -1, (p_ - 1) * (q_ - 1))
+enc = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+def token(d=D_, alg="RS256", kid="k1", **over):
+    claims = {"aud": ["app"], "iss": "https://t.cloudflareaccess.com", "email": "Me@example.com", "exp": time.time() + 60, "nbf": 0, **over}
+    body = enc(json.dumps({"alg": alg, "kid": kid}).encode()) + "." + enc(json.dumps(claims).encode())
+    size = (N_.bit_length() + 7) // 8
+    dig = access.SHA256 + hashlib.sha256(body.encode()).digest()
+    m = int.from_bytes(b"\0\1" + b"\xff" * (size - len(dig) - 3) + b"\0" + dig)
+    return body + "." + enc(pow(m, d, N_).to_bytes(size))
+assert not access.allowed(token())  # nothing configured: shut
+os.environ.update(ACCESS_TEAM="t.cloudflareaccess.com", ACCESS_AUD="app", ACCESS_EMAIL="me@example.com")
+access.KEYS["k1"], access.LAST[0] = (N_, E_), time.time()
+good = token()
+assert access.allowed(good)
+h_, b_, s_ = good.split(".")
+forged = enc(json.dumps({"aud": "app", "iss": "https://t.cloudflareaccess.com", "email": "me@example.com", "exp": 9e9}).encode())
+for bad in (None, "", "a.b.c", f"{h_}.{forged}.{s_}", token(d=D_ + 2), token(alg="none"), token(alg="HS256"), token(kid="k2"),
+            token(aud=["other"]), token(iss="https://evil.example"), token(email="you@example.com"), token(exp=time.time() - 5)):
+    assert not access.allowed(bad), bad
+prv = ThreadingHTTPServer(("127.0.0.1", 0), station.Handler)
+threading.Thread(target=prv.serve_forever, daemon=True).start()
+base2 = f"http://127.0.0.1:{prv.server_port}"
+pub = ThreadingHTTPServer(("127.0.0.1", 0), station.PublicHandler)
+threading.Thread(target=pub.serve_forever, daemon=True).start()
+def public(path, tok=good, data=None, **h):
+    req = urllib.request.Request(f"http://127.0.0.1:{pub.server_port}{path}", data, {"Cf-Access-Jwt-Assertion": tok or "", **h})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, dict(r.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers)
+for p in ("/jobs", "/server", "/api/stats", "/icon.png", "/files/cv-1.pdf", "/api/work"):
+    assert public(p, None)[0] == 403, p
+st, hd = public("/jobs")
+assert st == 200 and hd["X-Frame-Options"] == "DENY" and hd["Cache-Control"] == "private, no-store", (st, hd)
+auth = {"Authorization": "Bearer " + os.environ["WORKER_TOKEN"]}
+assert public("/api/work", **auth)[0] == 404 and public("/api/go", data=b"{}", **auth)[0] == 404 and public("/notify", data=b"{}")[0] == 404
+assert public("/act", data=b"a=x", Origin="https://evil.example")[0] == 403  # another site can't press buttons with your login
+# --- both doors serve the same app: a page differs only where a private page is hidden
+for path in ("/jobs", "/jobs?sort=score", "/job/1"):
+    bodies = [urllib.request.urlopen(urllib.request.Request(u + path, headers=h), timeout=10).read()
+              for u, h in ((f"http://127.0.0.1:{pub.server_port}", {"Cf-Access-Jwt-Assertion": good}), (base2, {}))]
+    assert bodies[0] == bodies[1], path
+pub.shutdown(); pub.server_close(); prv.shutdown(); prv.server_close()
+# --- PC worker: career-ops' own pipeline, only this run's files, and no letter means not done
+os.environ.update(STATION_URL="http://x", WORKER_TOKEN="t0ken", CLAUDE_OFF="", CV_BUILDER="")
+import worker
+worker.CO = os.path.join(tmp, "co")
+for d in ("output", "reports"):
+    os.makedirs(os.path.join(worker.CO, d))
+def made(name, ago=0):
+    p = os.path.join(worker.CO, name)
+    open(p, "wb").write(b"%PDF")
+    os.utime(p, (time.time() - ago,) * 2)
+sent, asked, letter = [], [], [True]
+def career_ops(prompt, extra, timeout, watch=None):
+    asked.append(prompt)
+    if not prompt.startswith("/career-ops cover"):
+        made("reports/001-acme.md"); made("output/cv-acme.pdf")
+    elif letter[0]:
+        made("output/001-acme-cover.pdf")
+    return True, ""
+worker.api = lambda path, data=None, raw=None: sent.append((path, data))
+worker.claude, worker.pdf_problems, worker.METER.spent = career_ops, lambda p, cover: [], lambda *a: 0.5
+made("output/older-job.pdf", 60)
+jobn = {"id": "1", "url": "https://x/1", "company": "Acme", "title": "Data Scientist", "location": "", "seniority": "",
+        "emp_type": "", "posted": "", "applicants": "", "jd": "x"}
+worker.go(jobn)
+assert sent[-1][1]["status"] == "done" and sent[-1][1]["usd"] == 0.5, sent[-1]
+assert sorted(sent[-1][1]["files"]) == ["001-acme-cover.pdf", "cv-acme.pdf"] and asked[1].startswith("/career-ops cover 001-acme")
+os.remove(os.path.join(worker.CO, "output", "001-acme-cover.pdf"))
+letter[0] = False
+worker.go(jobn)
+assert sent[-1][1]["status"] == "error" and sent[-1][1]["files"] == ["cv-acme.pdf"], sent[-1]
+worker.METER.spent, n = lambda *a: worker.CV_LIMIT - .5, len(asked)  # no room left for a letter: it isn't started
+worker.go(jobn)
+assert len(asked) == n + 1 and "limit" in sent[-1][1]["note"], sent[-1]
 print("all checks passed")

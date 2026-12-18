@@ -288,6 +288,48 @@ def llm_stats(c):
             "recent": [dict(r) for r in c.execute("select * from llm_calls order by at desc limit 15")]}
 
 
+def task_kind(task):
+    """The kind of call, without the job or company it was for."""
+    return "Pre-evaluating jobs" if (task or "").startswith("Pre-evaluating") else re.sub(r" (for|at|from) .*", "", task or "Other")
+
+
+def token_stats(c):
+    """Token totals for both models on the Server page."""
+    t = int(time.time())
+    win = {"5h": t - 5 * 3600, "24h": t - 86400, "7d": t - 7 * 86400, "all": 0}
+    first = t // 3600 * 3600 - 23 * 3600  # 24 whole hours, the last one still filling
+    hours = [first + i * 3600 for i in range(24)]
+    one = lambda q, *a: dict(c.execute(q, a).fetchone())
+    per_hour = lambda q: {r[0]: list(r)[1:] for r in c.execute(q, (first,))}
+    gemma = {k: one("select count(*) calls, coalesce(sum(not ok),0) failed, coalesce(sum(prompt_n),0) read, "
+                    "coalesce(sum(gen_n),0) written, coalesce(sum(ms),0) ms from llm_calls where at>=?", s) for k, s in win.items()}
+    kinds = {}
+    for r in c.execute("select * from llm_calls where at>=?", (win["24h"],)):
+        k = kinds.setdefault(task_kind(r["task"]), [0, 0, 0, 0])
+        for i, v in enumerate((1, r["prompt_n"], r["gen_n"], r["gen_ms"])):
+            k[i] += v or 0
+    got = per_hour("select at/3600*3600, sum(prompt_n), sum(gen_n) from llm_calls where at>=? group by 1")
+    gemma["hourly"] = [[v or 0 for v in got.get(h, (0, 0))] for h in hours]
+    gemma["tasks"] = sorted(({"task": k, "calls": n, "read": a, "written": b, "tps": b / ms * 1000 if ms else None}
+                             for k, (n, a, b, ms) in kinds.items()), key=lambda x: -x["read"] - x["written"])
+    sums = ", ".join(f"coalesce(sum({x}),0) {x}" for x in ("calls", "input", "cache_write", "cache_read", "output", "usd"))
+    total = "coalesce(sum(input+cache_write+cache_read+output),0) total"
+    claude = {src: {k: one(f"select {sums}, {total} from claude_use where at>=? and (source='workflow')=?", s, src == "workflow")
+                    for k, s in win.items()} for src in ("workflow", "chats")}
+    each = "input+cache_write+cache_read+output"
+    got = per_hour(f"select at/3600*3600, sum(case when source='workflow' then {each} else 0 end), "
+                   f"sum(case when source='workflow' then 0 else {each} end) from claude_use where at>=? group by 1")
+    claude["hourly"] = [got.get(h, [0, 0]) for h in hours]
+    rows = lambda q, *a: [dict(r) for r in c.execute(q, a)]
+    claude["models"] = rows(f"select model, source, {sums}, {total} from claude_use where at>=? group by 1, 2 order by usd desc", win["24h"])
+    claude["tasks"] = rows("select task, count(*) runs, sum(input+cache_write+cache_read) read, sum(output) output, sum(usd) usd "
+                           "from claude_runs where at>=? group by 1 order by usd desc", win["7d"])
+    claude["runs"] = rows("select * from claude_runs order by at desc limit 12")
+    claude["cvs"] = rows("select title || ' at ' || company name, go_usd usd from jobs where go_usd is not null order by go_at desc limit 6")
+    claude["scoring"] = one("select coalesce(sum(usd),0) n from claude_runs where task='Job scoring' and at>=?", win["5h"])["n"]
+    return {"hours": hours, "gemma": gemma, "claude": claude}
+
+
 def snapshot(c):
     hist = [{"t": s["t"], "termux_cpu": s["termux_cpu"], "llama_cpu": s["llama_cpu"], "cpu_big": s["cpu_big"],
              "cpu_little": s["cpu_little"], "gpu": s["gpu"], "mem": s["mem"]["used"],
@@ -297,5 +339,5 @@ def snapshot(c):
            c.execute("select * from samples where at>=? order by at", (int(time.time()) - 86400,))]
     return {"now": live[-1] if live else None, "hist": hist, "day": day, "slow": state["slow"],
             "info": state["info"], "model": state["model"], "procs": state["procs"][:25],
-            "uptime": uptime(), "llm": llm_stats(c),
+            "uptime": uptime(), "llm": llm_stats(c), "tokens": token_stats(c),
             "events": [dict(r) for r in c.execute("select * from events order by at desc limit 30")]}

@@ -57,6 +57,7 @@ You can search every bucket at once by company, role or city.
 - CPU per core, temperatures, memory, battery and storage
 - the local model's speed and failures, and what it's working on right now
 - how well its early scores agree with career-ops
+- tokens used by the local model and by Claude, and what each CV run cost
 - when each job source last succeeded
 
 A **morning brief** written by the local model arrives as a push notification at 08:00.
@@ -282,8 +283,17 @@ letter. It runs on your PC through Claude Code.
      `where pythonw` prints the path to use.
    - macOS or Linux: add `*/15 * * * * cd /path/to/station && python3 worker.py --log` with `crontab -e`.
 
-✅ **Check:** `python worker.py` runs without errors. In the career-ops folder, `claude -p "reply with ok"` prints
-`ok`.
+✅ **Check:** in the career-ops folder, `claude -p "reply with ok"` prints `ok`. Do this first: it creates the
+transcript folder Station counts spending from, and Station makes no Claude calls until it can see that. Then
+`python worker.py` runs without errors.
+
+**Spending limits.** Before each Claude call, the worker adds up what has been used so far, at API prices:
+
+- `CV_LIMIT` (default $2.50): one CV and cover letter run. At the limit, the cover letter isn't started.
+- `SCORE_LIMIT` (default $0.20): job scoring in any 5 hours. At the limit, jobs wait.
+- `CLAUDE_OFF=1` stops every Claude call.
+
+A call that has started is never cut off, so a run can end slightly over its limit.
 
 ---
 
@@ -323,6 +333,22 @@ Some employers reply through apps rather than email. To count those too, install
 as [SmsForwarder](https://github.com/pppscn/SmsForwarder) on your everyday phone. Point it at
 `http://<station>:8085/notify` as a POST webhook with fields `app`, `title` and `text`. Login codes and
 one-time passwords are dropped before anything is stored.
+
+</details>
+
+<details>
+<summary><b>Open Station from anywhere (Cloudflare Tunnel)</b></summary>
+
+Station can answer on a public address behind a [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/)
+login. It uses a separate port that checks Cloudflare's signed login on every request and allows one email address.
+
+1. Create a tunnel and an Access application for your hostname, with a policy that allows only your email.
+2. In `.env`, set `PUBLIC_PORT` (e.g. `8090`), `ACCESS_TEAM`, `ACCESS_AUD` and `ACCESS_EMAIL`. The port stays shut
+   until all four are set.
+3. Point the tunnel at `http://127.0.0.1:<PUBLIC_PORT>`. **Never point it at 8085, which has no login.**
+
+The worker and notification routes aren't available there. List any extra pages that must stay private in
+`PRIVATE_EXTRAS`.
 
 </details>
 
@@ -373,7 +399,7 @@ test suite has a minimal example.
 
 ## Security and privacy
 
-- **There is no login.** Anyone who can reach port 8085 can see everything. Keep `STATION_HOST` at `127.0.0.1`
+- **The main port has no login.** Anyone who can reach port 8085 can see everything. Keep `STATION_HOST` at `127.0.0.1`
   or your Tailscale address, and never forward the port on your router.
 - **PC endpoints** (`/api/work`, `/api/score`, `/api/go`, `/api/file`, ...) require `WORKER_TOKEN`. `/notify`
   doesn't, so it relies on the network being private.
@@ -414,8 +440,10 @@ test suite has a minimal example.
 | File | Role |
 |---|---|
 | `station.py` | The server: collectors, scoring, salary engine, pages and API |
+| `access.py` | Checks the Cloudflare login for an optional public address |
 | `monitor.py` | Device and model stats for the Server page |
 | `worker.py` | The PC side: career-ops runs, LinkedIn and Adzuna relay |
+| `usage.py` | Counts Claude tokens on the PC for the Server page |
 | `docs/` | The website |
 
 Ports: 8085 dashboard, 8087 model (local only), 8086 self-hosted ntfy. Runtime files (all gitignored):
