@@ -694,6 +694,9 @@ assert got["cur"] == 1 and got["versions"][1]["proof"] == [] and got["versions"]
 assert A(a="pick", id=aid, n=0) == "q1" and A(a="pick", id=aid, n=9) is None
 c.execute("insert into asks(job_id, want, status, at) values('q1', '{}', 'working', ?)", (station.now() - 700,))
 assert station.sheet(c, "q1")["asks"][-1]["status"] == "error"  # the PC died mid-answer: said so, not repeated
+A(a="new", job="q1", text="Referees?"); ask2 = station.next_ask(c, 0)
+station.save_answers(c, {"id": ask2["id"], "answers": [], "left": ["referees' details"]})  # said once, not asked for
+assert station.sheet(c, "q1")["asks"][-1]["note"] == "Only you can answer: referees' details" and A(a="dismiss", id=ask2["id"]) == "q1"
 assert A(a="drop", id=aid) == "q1" and station.sheet(c, "q1")["answers"] == []
 for t in ("answers", "asks"): c.execute(f"delete from {t}")
 c.execute("delete from jobs where id='q1'")
@@ -1035,6 +1038,8 @@ ck = worker.checked({"question": "q", "text": "I halved report errors by 40% in 
     {"words": "halved report errors", "source": "- **Halved report errors** by 10-40%"}, {"words": "7 weeks", "source": "in 7 weeks"}, {"words": "gone", "source": "x"}]},
     "- Halved report errors by 10-40% at Acme")
 assert [p["ok"] for p in ck["proof"]] == [True, False] and ck["check"] == ["7"], ck  # an invented claim is marked, not trusted
+assert "[[" not in worker.checked({"text": "I can start [[date, e.g. May]]. I know SQL."}, "")["text"] and worker.checked({"text": "[[why]]"}, "")["text"] == ""
+assert worker.section("a\n## B) x\ny\n## C) z", "## B)", "\n## C)") == "## B) x\ny" and worker.section("a", "## B)", "\n## C)") == ""
 # --- sponsorship comes from the Home Office register: a name Claude gives counts only if it is on it
 import sponsors
 R = sponsors.Register(["Barclays Bank PLC", "The Bank of New York Mellon", "AMAZON UK SERVICES LTD", "Puro Ventures Ltd t/a Speedy Freight", "Oho Group Limited"])

@@ -2146,7 +2146,7 @@ def next_ask(c, wait=25):
         if a and c.execute("update asks set status='working', at=? where id=? and status='queued'", (now(), a["id"])).rowcount:
             j = c.execute("select * from jobs where id=?", (a["job_id"],)).fetchone()
             r = c.execute("select * from answers where id=?", (a["answer_id"],)).fetchone()
-            return {"id": a["id"], **json.loads(a["want"]), "salary": (json.loads(j["salary"] or "{}") or {}).get("answer") or "",
+            return {"id": a["id"], **json.loads(a["want"]), "salary": (json.loads(j["salary"] or "{}") or {}).get("answer") or "", "why": j["co_why"] or "",
                     "job": {k: j[k] for k in ("id", "url", "title", "company", "location", "posted", "applicants", "seniority", "emp_type", "jd")},
                     "answer": r and {"question": r["question"], "limit": r["lim"], "text": json.loads(r["versions"])[r["cur"]]["text"]}}
         if time.time() > end:
@@ -2169,8 +2169,9 @@ def save_answers(c, d):
     else:
         for g in got:
             c.execute("insert into answers(job_id, question, lim, versions, cur) values(?,?,?,?,0)", (a["job_id"], g["question"], g["lim"], json.dumps([g["v"]])))
-    c.execute("update asks set status=?, note=?, usd=? where id=?",
-              ("done" if got else "error", None if got else str(d.get("error") or "Opus found no question in that.")[:300], d.get("usd"), a["id"]))
+    left = "; ".join(str(x) for x in d.get("left") or [])
+    note = f"Only you can answer: {left}"[:300] if left else None if got else str(d.get("error") or "Opus found no question in that.")[:300]
+    c.execute("update asks set status=?, note=?, usd=? where id=?", ("error" if note else "done", note, d.get("usd"), a["id"]))
 
 
 # ---------- replies to applications ----------
@@ -3765,6 +3766,8 @@ SHEET_JS = r"""<style>
 .sheet .end{font-size:12px;color:var(--muted);margin-top:16px}
 @media (max-width:700px){.back span{display:none}.sheet .dh h3{font-size:17px!important}.qa{grid-template-columns:minmax(0,1fr)}.qa>.no{text-align:left;font-size:18px;margin-bottom:4px}.ink{padding-left:0}.paste textarea,.tools .say,.reword input{font-size:16px}}
 </style><script>
+// career-ops' own list for a form it can't read
+const USUAL='Why are you interested in this role?\nWhy do you want to work here?\nTell us about a relevant project or achievement.\nWhat makes you a good fit for this position?\nHow did you hear about this role?';
 let sheetT,sheetD,sel=null;const nWords=t=>(t.replace(/\[\[(.*?)\]\]/g,'x').match(/\S+/g)||[]).length;
 const askPost=async d=>{const r=await fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});if(!r.ok)throw r.status;return r.json()};
 async function turn(swap,back){const s=back?-1:1;if(RM||!dlg.animate){swap();return}
@@ -3773,7 +3776,7 @@ dlg.animate([{transform:`perspective(1600px) rotateY(${-90*s}deg)`},{transform:'
 async function openSheet(id){const img=$('.dh img',dlg)?.getAttribute('src'),title=$('.dh h3',dlg)?.textContent||'',meta=$('.dh .meta',dlg)?.textContent||'';sheetJob=id;sheetD=null;clearTimeout(window.liveT);
 const u=new URL(location);u.searchParams.set('sheet',1);history.replaceState(null,'',u);
 await turn(()=>{if(sheetJob!==id)return;dlg.scrollTop=0;dlg.innerHTML=`<div class="jv sheet"><div class=dh>${img?`<img src="${esc(img)}" alt="">`:'<div class=nologo></div>'}<div><h3>Application questions</h3><div class=meta>${esc(title)}${meta?' · '+esc(meta.split(' · ')[0]):''}</div></div><button class=back onclick="leaveSheet()">Back<span> to job</span></button><span class=dnav><button class=x onclick="closeJob()" aria-label=Close title="Close (Esc)">×</button></span><i class=grab aria-hidden=true></i></div>
-<form class=paste><textarea rows=2 maxlength=20000 aria-label="Questions from the form" placeholder="Paste the questions from the application form. One or the whole page, word limits included."></textarea><footer><span>Written by Opus 5.6 from your CV. Each request uses a little of your Claude plan.</span><button class=go>Write answers</button></footer></form>
+<form class=paste><textarea rows=2 maxlength=20000 aria-label="Questions from the form" placeholder="Paste the questions from the application form, one or the whole page. Leave it empty for the usual five."></textarea><footer><span>Written by Opus 5.6 from your CV. Each request uses a little of your Claude plan.</span><button class=go>Write answers</button></footer></form>
 <div class=qas></div><p class=end></p></div>`});
 $('.paste textarea',dlg)?.focus({preventScroll:true});loadSheet(id)}
 function leaveSheet(){const id=sheetJob;clearTimeout(sheetT);const u=new URL(location);u.searchParams.delete('sheet');history.replaceState(null,'',u);
@@ -3807,7 +3810,7 @@ $('.end',dlg).textContent=(d.answers.length?'Underlined words are backed by a li
 async function send(d,el){if(el)el.classList.add('busy');try{const r=await askPost(d);if(sheetJob){draw(r);loadSheet(sheetJob)}return true}catch(e){if(el)el.classList.remove('busy');alert('That didn’t go through. Nothing was changed.');return false}}
 const ansOf=el=>sheetD.answers.find(a=>a.id==el.dataset.id);
 function plain(el){const c=$('.ans',el).cloneNode(true);$$('.src',c).forEach(x=>x.remove());const live=$$('.ans .blank',el);$$('.blank',c).forEach((b,i)=>b.replaceWith(live[i].value.trim()||b.dataset.t));return c.textContent}
-dlg.addEventListener('submit',async e=>{if(!e.target.matches('.paste'))return;e.preventDefault();const t=$('textarea',e.target),b=$('button',e.target);if(!t.value.trim())return t.focus();b.disabled=true;if(await send({a:'new',job:sheetJob,text:t.value}))t.value='';b.disabled=false});
+dlg.addEventListener('submit',async e=>{if(!e.target.matches('.paste'))return;e.preventDefault();const t=$('textarea',e.target),b=$('button',e.target);b.disabled=true;if(await send({a:'new',job:sheetJob,text:t.value.trim()||USUAL}))t.value='';b.disabled=false});
 dlg.addEventListener('click',async e=>{const p=e.target.closest('.pf');if(p&&getSelection().isCollapsed)return source(p);
 const b=e.target.closest('.sheet [data-a]');if(!b)return;const el=b.closest('.qa'),a=b.dataset.a;
 if(a==='dismiss')return send({a,id:+b.dataset.ask});if(a==='pick')return send({a,id:+el.dataset.id,n:+b.dataset.n});
