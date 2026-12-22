@@ -6,12 +6,12 @@ from datetime import datetime
 
 BUCKET = 600  # seconds; fine enough for a rolling 5-hour window
 # $ per million tokens: input, 5-minute cache write, 1-hour cache write, cache read, output (Anthropic's price list, Dec 2026)
-PRICES = (("opus-5-5", (4, 5, 8, .20, 20)), ("opus", (5, 6.25, 10, .50, 25)), ("sonnet-5-5", (2, 2.5, 4, .10, 10)),
-          ("sonnet-5", (2, 2.5, 4, .20, 10)), ("sonnet", (3, 3.75, 6, .30, 15)), ("haiku-5-5", (.1, .125, .2, .01, .5)),
+PRICES = (("opus-5-6", (4, 5, 8, .20, 20)), ("opus-5-5", (4, 5, 8, .20, 20)), ("opus", (5, 6.25, 10, .50, 25)), ("sonnet-5-6", (2, 2.5, 4, .10, 10)),
+          ("sonnet-5-5", (2, 2.5, 4, .10, 10)),          ("sonnet-5", (2, 2.5, 4, .20, 10)), ("sonnet", (3, 3.75, 6, .30, 15)), ("haiku-5-5", (.1, .125, .2, .01, .5)),
           ("haiku", (1, 1.25, 2, .10, 5)), ("fable-5-2", (8, 10, 16, .20, 40)), ("fable", (10, 12.5, 20, 1, 50)))
-TASKS = (("Tailor ", "Resume: first draft"), ("Fix only these problems", "Resume: fixes"), ("The fact checker could not", "Resume: fact fixes"),
+TASKS = ((r"Application questions\.", "Application answers"), ("Tailor ", "Resume: first draft"), ("Fix only these problems", "Resume: fixes"), ("The fact checker could not", "Resume: fact fixes"),
          (r"House rule: the resume must run|This resume JSON (prints|leaves)", "Resume: fitting the page"),
-         (r"Write the cover letter|.*<command-args>cover ", "Cover letter"), (r"Score each job posting|/career-ops triage|.*<command-args>triage", "Job scoring"),
+         (r"Write the cover letter|.*<command-args>cover ", "Cover letter"), (r"(?:Score|Judge) each job posting|/career-ops triage|.*<command-args>triage", "Job scoring"),
          (r".*<command-args>URL: ", "Evaluation + resume"))
 
 
@@ -59,8 +59,8 @@ class Meter:
         if d.get("type") != "assistant" or not u or not model.startswith("claude"):
             return  # "<synthetic>" lines are Claude Code's own error notes, not model calls
         folder = os.path.relpath(f, self.root).split(os.sep)[0]
-        # shortcut: workflow runs are Sonnet, your own chats in that folder are Opus; tag the runs if that changes
-        source = "workflow" if folder == self.workflow and "opus" not in model else "memory plugin" if "observer" in folder else "chats"
+        # shortcut: apart from application answers, Opus in that folder is your own chats; tag the runs if that changes
+        source = "workflow" if folder == self.workflow and ("opus" not in model or self.task(f) == "Application answers") else "memory plugin" if "observer" in folder else "chats"
         cc, made = u.get("cache_creation") or {}, u.get("cache_creation_input_tokens") or 0
         hour = cc.get("ephemeral_1h_input_tokens") or 0
         n = [u.get("input_tokens") or 0, made - hour, hour, u.get("cache_read_input_tokens") or 0, u.get("output_tokens") or 0]
@@ -71,14 +71,14 @@ class Meter:
         text = self.prompt.get(f, (0, ""))[1]
         return next((t for k, t in TASKS if re.match(k, text[:400], re.S)), "Other")
 
-    def spent(self, since, scoring=False):
-        """Dollars the job workflow used since then: on scoring jobs, or on everything else (CVs and cover letters)."""
+    def spent(self, since, task=None):
+        """Dollars the job workflow used since then: on one task, or on CVs and cover letters."""
         if not os.path.isdir(os.path.join(self.root, self.workflow)):
             raise OSError("Claude's transcripts are not at " + os.path.join(self.root, self.workflow))
         with self.lock:  # a CV run and a scoring batch can ask at the same time
             self.read(since)
             return sum(x[4] for x in self.calls.values() if x[1] == "workflow" and x[0] >= since
-                       and (self.task(x[5]) == "Job scoring") == scoring)
+                       and (self.task(x[5]) == task if task else self.task(x[5]) not in ("Job scoring", "Application answers")))
 
     def report(self, since):
         """What the server stores: 10-minute totals per source and model, and one line per workflow run."""

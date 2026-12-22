@@ -23,6 +23,7 @@ logos/
 files/
 events/
 applications.md
+sponsors.txt
 
 # Logs
 *.log
@@ -37,7 +38,6 @@ mockups/
 first.txt
 backfill.txt
 eval_triage.py
-icon-line-transparent.png
 
 # Python
 __pycache__/

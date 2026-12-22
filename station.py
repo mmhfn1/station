@@ -7,7 +7,7 @@ Standard library only, so it runs on Termux with just `pkg install python`.
 """
 import base64, io, zipfile, email, email.header, email.utils, html, imaplib, json, os, re, sqlite3, sys, time
 import socket, threading, urllib.error, urllib.parse, urllib.request
-import access, importlib, monitor
+import access, importlib, monitor, push
 socket.setdefaulttimeout(60)
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -25,6 +25,9 @@ SCHEMA = """
 create table if not exists notifications(id integer primary key, app text, title text, text text, at integer);
 create table if not exists meta(key text primary key, value text);
 create table if not exists mails(id text primary key);
+create table if not exists answers(id integer primary key, job_id text, question text, lim text, versions text, cur integer);
+create table if not exists asks(id integer primary key, job_id text, answer_id integer, want text, status text, note text, usd real, at integer);
+create table if not exists push_subs(endpoint text primary key, p256dh text, auth text);
 create table if not exists jobs(
   id text primary key, url text, title text, company text, location text, logo text,
   posted text, applicants text, seniority text, emp_type text, industry text, jd text, alert text,
@@ -646,19 +649,14 @@ def collect_sources(c):
 
 
 def alert_new(c):
-    """A push for each fresh board find that passes pre-evaluation, linking straight to the posting so you can apply early."""
-    rows = c.execute("select * from jobs where source is not null and alerted_at is null and pre_verdict in ('PASS', 'MARGINAL') "
-                     "and closed_at is null and seen_at>=?", (now() - 6 * 3600,)).fetchall()
+    """One push per job, as soon as Gemma or career-ops scores it 3.5 or more. career-ops' score counts over Gemma's."""
+    rows = c.execute("select * from jobs where alerted_at is null and closed_at is null and applied_at is null and seen_at>=? and "
+                     "case when co_status='scored' then co_score else pre_score end >= 3.5", (now() - 3 * DAY,)).fetchall()
     for j in rows:
         c.execute("update jobs set alerted_at=? where id=?", (now(), j["id"]))  # first: never two pushes for one job
-        if env("NTFY_URL"):
-            text = (f"{j['title']}\n{j['company']} · {city(j['location'] or '')} · posted {j['posted'] or 'recently'}\n"
-                    f"Pre-evaluation {j['pre_score']:.1f}/5 ({'strong' if j['pre_verdict'] == 'PASS' else 'borderline'})")
-            try:
-                urllib.request.urlopen(urllib.request.Request(env("NTFY_URL"), data=text.encode(), headers={
-                    "Title": "New job match", "Click": j["url"], "Tags": "briefcase", "Icon": ntfy_icon()}), timeout=30).close()
-            except OSError:
-                pass
+        notify(c, j["title"], f"{j['company']} · {city(j['location'] or '')} · posted {j['posted'] or 'recently'}\n"
+               f"{'career-ops' if j['co_status'] == 'scored' else 'Gemma'} scored it {final_score(j):.1f}/5",
+               "/jobs?job=" + urllib.parse.quote(j["id"]), j["id"], bool(j["logo"]))
     return len(rows)
 
 
@@ -795,7 +793,8 @@ def ingest_li_page(c, jid, page):
 # ---------- local pre-evaluation (career-ops' cheap first steps, on the server) ----------
 # The rules come from career-ops' modes/_brief.md: hard DQs, location scoring, comp, weights 35/25/25/15.
 
-SENIOR = re.compile(r"\b(senior|sr\.?|snr\.?|lead|principal|staff|head|manager|director|vp)\b", re.I)
+# assistant/associate vice president (AVP) passes: at UK banks it is a mid-level grade
+SENIOR = re.compile(r"\b(senior|sr\.?|snr\.?|lead|principal|staff|head|manager|director|[se]?vp|(?<!assistant )(?<!associate )vice[ -]president)\b", re.I)
 PERMIT_EUR = {"Netherlands": 52284, "Ireland": 40904, "Germany": 45934}  # 2026 minimums, per _brief.md
 
 
@@ -952,6 +951,8 @@ def score_parts(job, f):
         dq.append(f"asks {f['years_required']}+ years")
     if f["archetype"] == "not_data":
         dq.append("not a data/ML role")
+    if country(job["location"]) not in ("United Kingdom", "Other", *PERMIT_EUR):  # "Other" is a place we couldn't read
+        dq.append("outside your target countries")
     if f["no_sponsorship"]:
         dq.append("no sponsorship")
     if f["needs_dutch_or_german"] or foreign_language_ad(job["jd"]):
@@ -1809,7 +1810,7 @@ def save_usage(c, d):
         c.executemany("insert into claude_use(source, model, at, calls, input, cache_write, cache_read, output, usd) "
                       "values(?,?,?,?,?,?,?,?,?)", [(s, m, at, *n) for at, s, m, *n in d["rows"]])
         c.executemany("insert or replace into claude_runs values(?,?,?,?,?,?,?,?,?,?,?,?)", d["runs"])
-        meta(c, "claude_seen", {"at": now(), "off": bool(d.get("off")), "cv_limit": d.get("cv_limit"), "score_limit": d.get("score_limit")})
+        meta(c, "claude_seen", {"at": now(), "off": bool(d.get("off")), "cv_limit": d.get("cv_limit")})
         c.execute("commit")
     except Exception:
         c.execute("rollback")
@@ -1933,15 +1934,16 @@ def ingest_notification(c, d):
 
 # ---------- the PC worker's side (career-ops runs there) ----------
 
-def work_for_pc(c, limit=8, only_go=False):
+def work_for_pc(c, limit=8, only_go=False, only_score=False):
     cols = "id, url, title, company, location, posted, applicants, seniority, emp_type, jd, pre_score, pre_reasons"
     if only_go:
         return [dict(r) for r in c.execute(f"select {cols}, co_score, co_reason from jobs where go_status='requested' "
                                            f"and closed_at is null order by go_at")]
-    # Jobs scored before career-ops explained itself go round once more, in place (their bucket doesn't change).
-    score = [dict(r) for r in c.execute(f"select {cols} from jobs where closed_at is null and (co_status='queued' or "
-                                        f"(co_status='scored' and co_why is null)) order by co_status='queued' desc, "
-                                        f"pre_score desc limit ?", (limit,))]
+    # Only jobs never scored: with no spending limit, anything handed out twice would be paid for twice.
+    score = [dict(r) for r in c.execute(f"select {cols} from jobs where closed_at is null and co_status='queued' "
+                                        f"order by pre_score desc limit ?", (limit,))]
+    if only_score:
+        return score
     go = [dict(r) for r in c.execute(f"select {cols}, co_score, co_reason from jobs where go_status='requested' and closed_at is null "
                                      f"order by go_at")]
     want, hand = meta(c, "adzuna_want") or {}, []
@@ -2053,7 +2055,7 @@ def act(c, jid, a):
         except urllib.error.HTTPError:
             pass
         c.execute("update jobs set go_status='requested', go_at=?, go_note=null, go_step=null, go_detail=null "
-                  "where id=? and co_status='scored'",
+                  "where id=? and co_status is not null",  # a notification can ask before career-ops has scored it
                   (now(), jid))
     elif a == "score":  # "send to career-ops anyway" for a job the server filtered out
         c.execute("update jobs set co_status='queued' where id=? and coalesce(co_status, 'error')='error'", (jid,))
@@ -2072,6 +2074,103 @@ def act(c, jid, a):
     elif a == "unapply":
         c.execute("update jobs set applied_at=null, outcome=null, outcome_at=null, rounds=null where id=?", (jid,))
         c.execute("delete from replies where job_id=?", (jid,))
+
+
+# ---------- application questions (Opus, on the PC) ----------
+# asks: what you asked for, each paid for once. answers: one per question on the form, with every version kept.
+
+def stale_asks(c):
+    c.execute("update asks set status='error', note='Your PC stopped before it finished. Try again.' where status='working' and at<?", (now() - 600,))
+
+
+def sheet(c, jid):
+    """Everything the answer sheet shows for one job."""
+    stale_asks(c)
+    seen = meta(c, "claude_seen") or {}
+    return {"answers": [{**dict(r), "versions": json.loads(r["versions"])} for r in
+                        c.execute("select id, question, lim, versions, cur from answers where job_id=? order by id", (jid,))],
+            "asks": [dict(r) for r in c.execute("select id, answer_id, status, note from asks where job_id=? and status!='done' order by id", (jid,))],
+            "usd": c.execute("select coalesce(sum(usd), 0) from asks where job_id=?", (jid,)).fetchone()[0],
+            "pc": now() - seen["at"] if seen.get("at") else None, "off": bool(seen.get("off"))}
+
+
+def sheet_act(c, d):
+    """One change to the sheet; returns the job's id, or None if it makes no sense."""
+    a, text = d.get("a"), str(d.get("text") or "").strip()
+    if a == "new":
+        jid = str(d.get("job"))
+        if not text or len(text) > 20000 or not c.execute("select 1 from jobs where id=?", (jid,)).fetchone():
+            return None
+        want = json.dumps({"text": text})
+        if not c.execute("select 1 from asks where job_id=? and want=? and status in ('queued', 'working')", (jid, want)).fetchone():  # a double tap
+            c.execute("insert into asks(job_id, want, status, at) values(?,?,'queued',?)", (jid, want, now()))
+        return jid
+    if a == "dismiss":  # a failed request, or one the PC hasn't started
+        r = c.execute("select job_id from asks where id=? and status in ('queued', 'error')", (d.get("id"),)).fetchone()
+        c.execute("update asks set status='done' where id=? and status in ('queued', 'error')", (d.get("id"),))
+        return r and r[0]
+    r = c.execute("select * from answers where id=?", (d.get("id"),)).fetchone()
+    if not r:
+        return None
+    vs = json.loads(r["versions"])
+    if a == "drop":
+        c.execute("delete from answers where id=?", (r["id"],))
+        c.execute("update asks set status='done' where answer_id=? and status!='working'", (r["id"],))
+    elif a == "pick" and isinstance(d.get("n"), int) and 0 <= d["n"] < len(vs):
+        c.execute("update answers set cur=? where id=?", (d["n"], r["id"]))
+    elif a == "save" and text and len(text) <= 20000:  # your own edit
+        old = vs[r["cur"]]
+        vs.append({"text": text, "by": "you", "proof": [p for p in old.get("proof", []) if p["words"] in text],
+                   "check": [n for n in old.get("check", []) if n in text]})
+        c.execute("update answers set versions=?, cur=? where id=?", (json.dumps(vs), len(vs) - 1, r["id"]))
+    elif a == "redo":
+        words, say = d.get("words"), str(d.get("say") or "").strip()[:1000]
+        part = str(d.get("part") or "").strip()
+        if not (isinstance(words, int) and 1 <= words <= 1500 or say) or part and part not in vs[r["cur"]]["text"]:
+            return None
+        if not c.execute("select 1 from asks where answer_id=? and status in ('queued', 'working')", (r["id"],)).fetchone():
+            c.execute("update asks set status='done' where answer_id=? and status='error'", (r["id"],))
+            c.execute("insert into asks(job_id, answer_id, want, status, at) values(?,?,?,'queued',?)",
+                      (r["job_id"], r["id"], json.dumps({"words": words, "say": say, "part": part}), now()))
+    else:
+        return None
+    return r["job_id"]
+
+
+def next_ask(c, wait=25):
+    """The PC waits on this, so an answer starts the moment you ask."""
+    stale_asks(c)
+    end = time.time() + wait
+    while True:
+        a = c.execute("select * from asks where status='queued' order by id limit 1").fetchone()
+        if a and c.execute("update asks set status='working', at=? where id=? and status='queued'", (now(), a["id"])).rowcount:
+            j = c.execute("select * from jobs where id=?", (a["job_id"],)).fetchone()
+            r = c.execute("select * from answers where id=?", (a["answer_id"],)).fetchone()
+            return {"id": a["id"], **json.loads(a["want"]), "salary": (json.loads(j["salary"] or "{}") or {}).get("answer") or "",
+                    "job": {k: j[k] for k in ("id", "url", "title", "company", "location", "posted", "applicants", "seniority", "emp_type", "jd")},
+                    "answer": r and {"question": r["question"], "limit": r["lim"], "text": json.loads(r["versions"])[r["cur"]]["text"]}}
+        if time.time() > end:
+            return {}
+        time.sleep(.5)
+
+
+def save_answers(c, d):
+    a = c.execute("select * from asks where id=?", (d.get("id"),)).fetchone()
+    if not a or a["status"] == "done":
+        return
+    got = [{"question": str(x["question"])[:2000], "lim": str(x.get("limit") or "")[:60],
+            "v": {"text": str(x["text"]).strip(), "by": "opus", "proof": x.get("proof") or [], "check": x.get("check") or []}}
+           for x in d.get("answers") or [] if x.get("question") and str(x.get("text") or "").strip()]
+    if a["answer_id"] and got:
+        r = c.execute("select * from answers where id=?", (a["answer_id"],)).fetchone()
+        if r:
+            vs = json.loads(r["versions"]) + [got[0]["v"]]
+            c.execute("update answers set versions=?, cur=? where id=?", (json.dumps(vs), len(vs) - 1, r["id"]))
+    else:
+        for g in got:
+            c.execute("insert into answers(job_id, question, lim, versions, cur) values(?,?,?,?,0)", (a["job_id"], g["question"], g["lim"], json.dumps([g["v"]])))
+    c.execute("update asks set status=?, note=?, usd=? where id=?",
+              ("done" if got else "error", None if got else str(d.get("error") or "Opus found no question in that.")[:300], d.get("usd"), a["id"]))
 
 
 # ---------- replies to applications ----------
@@ -2320,9 +2419,61 @@ def digest_text(c):
     return "\n".join(lines)
 
 
-def ntfy_icon():
-    """Grayscale so it suits monochrome notification themes; ntfy's own status-bar icon can't be changed."""
-    return f'http://{env("STATION_HOST", "127.0.0.1")}:{env("STATION_PORT", "8085")}/icon-line.png'
+# ---------- notifications (Web Push, see push.py) ----------
+
+def push_key(c):
+    """The key browsers know this server by. Made once: a new one would cut off every browser that subscribed."""
+    if not meta(c, "push_key"):
+        c.execute("insert or ignore into meta values('push_key', ?)", (json.dumps(push.new_key()),))
+    return meta(c, "push_key")
+
+
+def notify(c, title, text, url="/", job=None, logo=False):
+    """A notification on every device that turned them on; a job's id adds the Create CV and Close job buttons, logo its company's.
+    Returns how many devices' push services accepted it."""
+    subs, sent = c.execute("select * from push_subs").fetchall(), 0
+    # push services take 4 KB at most, so long text is cut
+    data = json.dumps({"title": title, "text": text.encode()[:2800].decode("utf-8", "ignore"), "url": url, "job": job, "logo": logo}, ensure_ascii=False).encode()
+    for s in subs:
+        try:
+            push.send(push_key(c), s, data)
+            sent += 1
+        except Exception as e:  # one device's trouble must not cost the others theirs
+            if getattr(e, "code", None) in (404, 410):  # that browser unsubscribed or was uninstalled
+                c.execute("delete from push_subs where endpoint=?", (s["endpoint"],))
+            print("notification failed:", type(e).__name__, e, flush=True)
+    return sent
+
+
+def push_form(c, d):
+    """The Server page's notification switch: on and off for the browser that asks, and a test to every device."""
+    if d.get("a") == "test":
+        return {"sent": notify(c, "Test from Station", "Notifications are working.", "/server")}
+    if d.get("a") == "off":
+        c.execute("delete from push_subs where endpoint=?", (str(d.get("endpoint")),))
+        return {}
+    sub = d.get("sub") if isinstance(d.get("sub"), dict) else {}
+    keys = sub.get("keys") if isinstance(sub.get("keys"), dict) else {}
+    end, p, a = str(sub.get("endpoint")), str(keys.get("p256dh")), str(keys.get("auth"))
+    if d.get("a") != "on" or not push.SERVICES.fullmatch(end) or not re.fullmatch(r"[\w-]{87}", p) or not re.fullmatch(r"[\w-]{22}", a):
+        return None
+    c.execute("insert or replace into push_subs values(?,?,?)", (end, p, a))
+    return {}
+
+
+def act_from_push(c, jid, a):
+    """A button on a job's notification, which may be hours old: act only if it still makes sense, and say what happened."""
+    j = c.execute("select * from jobs where id=?", (jid,)).fetchone()
+    if not j or j["closed_at"]:
+        return "This job is already closed."
+    if a == "go" and j["go_status"] in ("requested", "running", "done"):  # never a second paid run by accident
+        return {"requested": "The CV is already queued.", "running": "The CV is already being written.", "done": "The CV is already made."}[j["go_status"]]
+    act(c, jid, a)
+    j = c.execute("select go_status, closed_at from jobs where id=?", (jid,)).fetchone()
+    if a == "close":
+        return "Job closed."
+    return ("CV queued. It starts when your PC is on." if j["go_status"] == "requested" else
+            "The posting has closed, so no CV was started." if j["closed_at"] else "The CV couldn't be started. Open the job to see why.")
 
 
 def send_digest(c):
@@ -2331,12 +2482,7 @@ def send_digest(c):
         with model_turn():
             b = write_brief(c)
     text = b["text"] or digest_text(c)
-    url = env("NTFY_URL")
-    if not url:
-        print(text)
-        return
-    req = urllib.request.Request(url, data=text.encode(), headers={"Title": "Station", "Icon": ntfy_icon()})
-    urllib.request.urlopen(req, timeout=30).close()
+    notify(c, "Morning brief", text)
 
 
 # ---------- charts (inline SVG, no libraries) ----------
@@ -2518,8 +2664,7 @@ def job_detail(c, jid):
             f'<span>{l}</span><span class=pt><i style="width:{max(0, min(5, v)) * 20:.0f}%"></i></span><span>{v:g}</span>'
             for l, v in parts) + "</div>"
     if j["co_status"] == "scored":
-        why = j["co_why"] or (f"{j['co_reason']} (The full explanation arrives with the next scoring run.)"
-                              if j["co_reason"] else "")
+        why = j["co_why"] or j["co_reason"] or ""
         co = (f'<span class="badge {(j["co_verdict"] or "").lower()}">{e(j["co_verdict"] or "")} '
               f'{j["co_score"] or 0:.1f}</span><p>{e(why)}</p>')
     elif j["co_status"] == "queued":
@@ -2589,12 +2734,15 @@ def job_detail(c, jid):
         f'<span class=badge title="Salary expectation">{sym}{sal["low"]:,}–{sym}{sal["high"]:,}</span>' if sal.get("low") else "",
         f'<span class="badge {OUTCOME_CLS.get(j["outcome"] or "", "")}">{e(app_status(j))}</span>' if j["applied_at"] else "",
         f'<span class="badge {e(j["go_status"])}">{e(go_chip_text(j))}</span>' if j["go_status"] in GO_TEXT else ""))
+    n = c.execute("select count(*) from answers where job_id=?", (jid,)).fetchone()[0]
+    if n or not j["closed_at"]:
+        primary.append(f'<button class=qs onclick="openSheet(cur)">Application questions{f" · {n}" if n else ""}</button>')
     more = (f'<div class=omenu><button class=more aria-haspopup=menu aria-expanded=false aria-label="More actions">⋯</button>'
             f'<div class=menu role=menu hidden>{"".join(menu)}</div></div>' if menu else "")
     link = (f'<a class="btn mag" href="{e(j["url"])}" target=_blank rel=noopener><span>'
             f'{"Open on LinkedIn" if str(j["id"]).isdigit() else "Open on " + e(j["source"] or "company site")} ↗</span></a>')
     tabs = [("ov", "Overview", f'<h4>Pre-evaluation <span class=muted>(Gemma, local server)</span></h4>{pre}'
-                               f'<h4>career-ops <span class=muted>(Sonnet 5.5, on your PC)</span></h4>{co}')]
+                               f'<h4>career-ops <span class=muted>(Sonnet 5.6, on your PC)</span></h4>{co}')]
     if salary_html(j):
         tabs.append(("sal", "Salary", salary_html(j).replace("<h4>Salary expectation", "<h4 class=sr>Salary expectation", 1)))
     if go or applied:
@@ -2718,7 +2866,7 @@ def jobs_section(c, f=None, by_date=True):
     if msg:
         c.execute("delete from meta where key='sources_msg'")  # shown once
     out.insert(out.index(next(x for x in out if x.startswith("<section class=list"))), "<p class=hits id=hits hidden></p>")
-    out.append("</div></div>" + JOBS_JS.replace("{DNAV}", DNAV))
+    out.append("</div></div>" + JOBS_JS.replace("{DNAV}", DNAV) + SHEET_JS)
     return "".join(out)
 
 
@@ -2862,13 +3010,18 @@ def render(c, path="/", q=None):
         if hasattr(m, "TAB") and path == m.TAB[1]:
             return page(path, *m.render(c, q), c)
     if path == "/server":
-        return page(path, "Server", chip("connecting…"), SERVER_BODY, c)
+        return page(path, "Server", chip("connecting…"), SERVER_BODY + PUSH_CARD, c)
     if path == "/jobs":
         return page(path, "Jobs", jobs_chips(c), jobs_section(c, focus_of(q), q.get("sort") != "score"), c)
     return page("/jobs", "Jobs", jobs_chips(c), jobs_section(c, focus_of(q), q.get("sort") != "score"), c)  # the start page
 
 
 # ---------- web server ----------
+
+def icon(name):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "rb") as f:
+        return f.read()
+
 
 class Handler(BaseHTTPRequestHandler):
     def send(self, code, body, ctype="text/html; charset=utf-8", headers=None):
@@ -2910,12 +3063,15 @@ class Handler(BaseHTTPRequestHandler):
         with db() as c:
             if u.path in [p for p, _ in tabs()] + ["/"]:
                 return self.send(200, render(c, u.path, dict(urllib.parse.parse_qsl(u.query))))
-            if u.path in ("/icon.png", "/favicon.ico", "/icon-line.png"):
-                name = "icon-line.png" if u.path == "/icon-line.png" else "icon.png"
-                if name == "icon-line.png":  # notification clients fetch this; logged so a missing icon can be traced
-                    print(f"icon fetched by {self.client_address[0]} ({self.headers.get('User-Agent', '')[:60]})", flush=True)
-                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "rb") as f:
-                    return self.send(200, f.read(), "image/png", {"Cache-Control": "max-age=86400"})
+            if u.path in ("/icon.png", "/favicon.ico", "/icon-app.png"):
+                return self.send(200, icon("icon-app.png" if u.path == "/icon-app.png" else "icon.png"), "image/png", {"Cache-Control": "max-age=86400"})
+            if u.path == "/manifest.json":
+                return self.send(200, json.dumps(MANIFEST), "application/manifest+json")
+            if u.path == "/sw.js":  # the icon is built in, so it still shows once the login has expired
+                js = SW_JS.replace("/icon-line-transparent.png", "data:image/png;base64," + base64.b64encode(icon("icon-line-transparent.png")).decode())
+                return self.send(200, js, "text/javascript; charset=utf-8", {"Cache-Control": "no-cache"})
+            if u.path == "/push":
+                return self.send(200, json.dumps({"key": push.enc(push.public(push_key(c)))}), "application/json", {"Cache-Control": "no-store"})
             if u.path == "/api/bar":
                 return self.send(200, status_bar(health(c)), headers={"Cache-Control": "no-store"})
             if u.path.startswith("/job/"):
@@ -2945,11 +3101,17 @@ class Handler(BaseHTTPRequestHandler):
             if u.path.startswith("/files/"):
                 name = urllib.parse.unquote(u.path[7:])
                 return self.static(FILES, name, "application/pdf" if name.endswith(".pdf") else "text/plain; charset=utf-8")
+            if u.path == "/ask":
+                return self.send(200, json.dumps(sheet(c, dict(urllib.parse.parse_qsl(u.query)).get("job"))), "application/json", {"Cache-Control": "no-store"})
+            if u.path == "/api/ask":
+                return self.send(200, json.dumps(next_ask(c)), "application/json") if self.worker_ok() else self.send(401, "Unauthorized")
             if u.path == "/api/work":
                 if not self.worker_ok():
                     return self.send(401, "Unauthorized")
                 if urllib.parse.parse_qs(u.query).get("only") == ["go"]:  # the worker's quick check during long runs: no side effects
                     return self.send(200, json.dumps({"go": work_for_pc(c, only_go=True)}), "application/json")
+                if urllib.parse.parse_qs(u.query).get("only") == ["score"]:
+                    return self.send(200, json.dumps({"score": work_for_pc(c, only_score=True)}), "application/json")
                 return self.send(200, json.dumps(work_for_pc(c)), "application/json")
         self.send(404, "Not found")
 
@@ -2988,8 +3150,16 @@ class Handler(BaseHTTPRequestHandler):
                 stored = ingest_notification(c, data)
                 return self.send(200, json.dumps({"ok": True, "stored": stored}), "application/json")
             if u.path == "/act" and data.get("a") in ("go", "stop", "score", "hide", "close", "reopen", "applied", "unapply"):
+                if data.get("from") == "push" and data["a"] in ("go", "close"):
+                    return self.send(200, json.dumps({"text": act_from_push(c, data.get("id"), data["a"])}), "application/json")
                 act(c, data.get("id"), data["a"])
                 return self.send(303, "", headers={"Location": "/jobs"})
+            if u.path == "/ask":
+                jid = sheet_act(c, data)
+                return self.send(200 if jid else 400, json.dumps(sheet(c, jid) if jid else {}), "application/json")
+            if u.path == "/push":
+                out = push_form(c, data)
+                return self.send(400 if out is None else 200, json.dumps(out or {}), "application/json")
             if u.path == "/sources" and data.get("a") in ("add", "remove"):
                 meta(c, "sources_msg", add_source(c, data.get("name"), data.get("url")) if data["a"] == "add"
                      else remove_source(c, data.get("name")))
@@ -2997,11 +3167,11 @@ class Handler(BaseHTTPRequestHandler):
             for m in extras():
                 if hasattr(m, "form") and m.form(self, c, u, data):
                     return
-            if u.path in ("/api/score", "/api/go", "/api/adzuna", "/api/linkedin", "/api/usage"):
+            if u.path in ("/api/score", "/api/go", "/api/adzuna", "/api/linkedin", "/api/usage", "/api/ask"):
                 if not self.worker_ok():
                     return self.send(401, "Unauthorized")
                 out = {"/api/score": save_score, "/api/go": save_go, "/api/adzuna": save_adzuna,
-                 "/api/linkedin": save_linkedin, "/api/usage": save_usage}[u.path](c, data)
+                 "/api/linkedin": save_linkedin, "/api/usage": save_usage, "/api/ask": save_answers}[u.path](c, data)
                 return self.send(200, json.dumps(out if isinstance(out, dict) else {}), "application/json")
         self.send(404, "Not found")
 
@@ -3058,7 +3228,7 @@ class PublicHandler(Handler):
             VIEW.public = False
 
     def do_GET(self):
-        self.guarded(super().do_GET, lambda p: p == "/api/work")
+        self.guarded(super().do_GET, lambda p: p in ("/api/work", "/api/ask"))
 
     def do_POST(self):
         self.guarded(super().do_POST, lambda p: p == "/notify" or p.startswith("/api/"))
@@ -3087,9 +3257,33 @@ def listening(host, port):
     return False
 
 
+MANIFEST = {"name": "Station", "short_name": "Station", "id": "/", "start_url": "/", "display": "standalone",
+            "background_color": "#0b0b0b", "theme_color": "#0b0b0b", "icons": [{"src": "/icon.png", "sizes": "512x512", "type": "image/png"},
+                      # Android cuts this one to its icon shape, so its dark background fills it instead of a white plate
+                      {"src": "/icon-app.png?v=2", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}]}
+
+# The part that runs in the browser when a notification arrives, with Station closed.
+# Android always shows the app's own icon; the one on the right is the company's logo, or else see-through (left out, Chrome draws a letter).
+SW_JS = """const NONE='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==';
+const show=(title,o)=>self.registration.showNotification(title,{icon:NONE,badge:'/icon-line-transparent.png',...o});
+const logo=async d=>{if(!d.logo)return NONE;try{const r=await fetch('/logo/'+encodeURIComponent(d.job)),b=await r.blob();if(!r.ok||!/^image/.test(b.type))return NONE;
+return `data:${b.type};base64,`+btoa(Array.from(new Uint8Array(await b.arrayBuffer()),x=>String.fromCharCode(x)).join(''))}catch(e){return NONE}};
+self.addEventListener('install',()=>self.skipWaiting());
+self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
+self.addEventListener('push',e=>{const d=e.data.json();
+e.waitUntil(logo(d).then(icon=>show(d.title,{body:d.text,icon,data:d,actions:d.job?[{action:'go',title:'Create CV'},{action:'close',title:'Close job'}]:[]})))});
+self.addEventListener('notificationclick',e=>{const d=e.notification.data,a=e.action;e.notification.close();
+if(!a)return e.waitUntil(self.clients.openWindow(d.url));
+e.waitUntil((async()=>{let text;
+try{const r=await fetch('/act',{method:'POST',redirect:'manual',body:new URLSearchParams({a,id:d.job,from:'push'})});
+if(!r.ok)throw 0;text=(await r.json()).text}
+catch(x){text="That didn't go through: Station needs you to sign in again, or is offline. Tap to open the job."}
+await show(d.title,{body:text,data:{...d,job:null}})})())});
+"""
+
 PAGE_HEAD = """<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Station</title>
-<link rel=icon type=image/png href=/icon.png><link rel=apple-touch-icon href=/icon.png><style>
+<link rel=manifest href=/manifest.json crossorigin=use-credentials><link rel=icon type=image/png href=/icon.png><link rel=apple-touch-icon href=/icon.png><style>
 :root{--bg:#f9f9f9;--card:#fff;--fg:#191919;--muted:#666;--line:#e7e7e7;--axis:#c2c2c2;--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;
  --good:#006c10;--warn:#8a5a00;--bad:#b42335}
 @media (prefers-color-scheme:dark){:root{--bg:#0b0b0b;--card:#191919;--fg:#efefef;--muted:#9c9c9c;--line:#303030;
@@ -3274,6 +3468,25 @@ a.al{text-decoration:none}a.al:hover b{text-decoration:underline}
  padding:4px 8px;font-size:12px;display:none;white-space:nowrap;z-index:9}.cw{position:relative}.num{text-align:right;font-variant-numeric:tabular-nums}
 </style></head><body>"""
 
+PUSH_CARD = """<div class=card><h3>Notifications</h3><p id=psay class=muted>Checking…</p><p><button id=pon hidden></button> <button id=ptest hidden>Send a test</button></p></div>
+<script>(async()=>{const say=t=>psay.textContent=t,post=d=>fetch('/push',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});
+if(!isSecureContext)return say('Open Station at its public https address to turn notifications on for that device.');
+if(!('serviceWorker' in navigator&&'PushManager' in window))return say('This browser can\u2019t receive notifications from Station.');
+try{const reg=await navigator.serviceWorker.register('/sw.js'),{key}=await(await fetch('/push')).json();
+let sub=await reg.pushManager.getSubscription();
+if(sub)await post({a:'on',sub}); // the server may have dropped it
+const draw=()=>{say(sub?'On for this device: new job matches, the morning brief and alerts.':'Off on this device.');
+pon.textContent=sub?'Turn off':'Turn on notifications';pon.hidden=false;ptest.hidden=!sub};draw();
+pon.onclick=async()=>{pon.disabled=true;try{
+if(sub){await post({a:'off',endpoint:sub.endpoint});await sub.unsubscribe();sub=null;draw()}
+else if(await Notification.requestPermission()!=='granted')say('Notifications are blocked for Station in this browser\u2019s site settings.');
+else{const s=await(await navigator.serviceWorker.ready).pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+if((await post({a:'on',sub:s})).ok){sub=s;draw()}else{await s.unsubscribe();say('Station refused this browser\u2019s push service.')}}
+}catch(e){say('That didn\u2019t work: '+e.message)}pon.disabled=false};
+ptest.onclick=async()=>{ptest.disabled=true;try{const {sent}=await(await post({a:'test'})).json();
+say(sent?`Test sent to ${sent} device${sent>1?'s':''}.`:'The test failed. The server log says why.')}catch(e){say('Station didn\u2019t answer.')}ptest.disabled=false};
+}catch(e){say('Couldn\u2019t set up notifications: '+e.message)}})()</script>"""
+
 SERVER_BODY = """<div class=gemma id=gemma></div><div class=grid2 id=tokens></div><div class=tiles id=tiles></div><div class=grid2 id=cards></div>
 <details><summary>What Android does not let an app read (no root)</summary><p class=muted>Overall CPU
 utilisation and load average (/proc/stat, /proc/loadavg), GPU utilisation, clocks and per-process GPU use (kgsl), network
@@ -3329,7 +3542,7 @@ function tokenCards(d,open){ // Gemma counts its own calls; Claude's come from t
   card('Claude tokens <span class=muted>· your subscription, counted on the PC</span>',
     (seen?`<p><b class=big>${n0(w.total)}</b> by the job workflow in the last 5 hours, ${usd(w.usd)} · ${seen.off?'<span class=ok>workflow calls are switched off</span>':'workflow calls are on'}<br><span class=muted>That is ${share<.05&&w.usd?'under 0.1':f1(share)}% of this PC's Claude use by value; your own chats used ${n0(o.total)} tokens, ${usd(o.usd)}. <span class="${late?'warn':''}">Updated ${ago(seen.at)}${late?': is the PC on?':''}</span></span></p>`:'<p class=muted>Waiting for the first report from the PC.</p>')+
     (seen&&seen.cv_limit?'<p class=muted>CV + cover letter runs, each with its own limit</p>'+(k.cvs.map(j=>bar(j.name,j.usd,seen.cv_limit,`${usd(j.usd)} of ${usd(seen.cv_limit)}`)).join('')||'<p class=muted>None since the limit was added.</p>')+
-      '<p class=muted>Job scoring, last 5 hours</p>'+bar('all scoring',k.scoring,seen.score_limit,`${usd(k.scoring)} of ${usd(seen.score_limit)}`):'')+
+      '<p class=muted>Job scoring, last 5 hours</p>'+`<p>${usd(k.scoring)}, no limit: each job is scored once</p>`:'')+
     tbl(['job workflow','calls','input','cache write','cache read','output','value'],W.map(([i,l])=>[l,n0(k.workflow[i].calls),n0(k.workflow[i].input),n0(k.workflow[i].cache_write),n0(k.workflow[i].cache_read),n0(k.workflow[i].output),usd(k.workflow[i].usd)]))+
     tbl(['your own chats','calls','input','cache write','cache read','output','value'],W.map(([i,l])=>[l,n0(k.chats[i].calls),n0(k.chats[i].input),n0(k.chats[i].cache_write),n0(k.chats[i].cache_read),n0(k.chats[i].output),usd(k.chats[i].usd)]))+
     '<p class=muted>Thousands of tokens per hour, last 24 hours</p>'+line('ctok',hrs,charts.ctok.series,'k',90)+
@@ -3441,8 +3654,8 @@ function tag(a,on){a.style.viewTransitionName=on?'jcard':'';const l=$('img,.nolo
 function morph(a,f){if(!a||!inView(a)||RM||!document.startViewTransition){f();return Promise.resolve()}tag(a,true);
 const t=document.startViewTransition(()=>{tag(a,false);f()});t.ready.catch(()=>{});t.finished.catch(()=>{});return t.updateCallbackDone.catch(()=>{})}
 function shell(a){const img=a&&$('img',a);return a?`<div class=jv><div class=dh>${img?`<img src="${img.src}" alt="">`:'<div class=nologo></div>'}<div><h3>${esc($('.t',a).textContent)}</h3><div class=meta>${esc($('.meta',a).textContent)}</div></div>{DNAV}</div>${SKB}</div>`:`<div class=jv><div class=dh><i class="skel sk-logo"></i><div></div>{DNAV}</div>${SKB}</div>`}
-let cur=null,seq=0;
-async function open1(id,o={}){const my=++seq;let shown;cur=id;const a=tileOf(id);$$('article.job').forEach(x=>x.classList.toggle('sel',x.dataset.id===id));
+let cur=null,seq=0,sheetJob=null;  // sheetJob: the card is turned over to its answer sheet
+async function open1(id,o={}){if(o.quiet&&sheetJob)return;sheetJob=null;const my=++seq;let shown;cur=id;const a=tileOf(id);$$('article.job').forEach(x=>x.classList.toggle('sel',x.dataset.id===id));
 if(!o.quiet){if(!dlg.open){dlg.innerHTML=shell(a);shown=morph(a,()=>dlg.showModal())}else{dlg.innerHTML=shell(a);dlg.scrollTop=0;if(o.dir)$('.jv',dlg).classList.add(o.dir>0?'from-r':'from-l');if(a)a.scrollIntoView({block:'nearest'})}}
 const u=new URL(location);u.searchParams.set('job',id);history.replaceState(null,'',u);
 let r;try{r=await fetch('/job/'+encodeURIComponent(id))}catch(e){return}if(my!==seq)return;
@@ -3452,12 +3665,12 @@ if(o.quiet&&$('.menu:not([hidden]),.holding',dlg)){clearTimeout(window.liveT);wi
 const top=dlg.scrollTop,tab=o.quiet&&$('.dtabs button[aria-selected=true]',dlg)?.dataset.t;dlg.innerHTML=t;
 if(o.quiet)dlg.scrollTop=top;else $$('.keys,.acts,.dtabs,.dpane:not([hidden]),.warn,.wait',dlg).forEach(x=>x.classList.add('in'));wire(dlg,tab);
 clearTimeout(window.liveT);if(t.includes('data-live'))window.liveT=setTimeout(()=>{if(cur===id)open1(id,{quiet:true})},10000)}
-function closeJob(fast){if(!dlg.open)return;const a=tileOf(cur);cur=null;seq++;clearTimeout(window.liveT);
+function closeJob(fast){if(!dlg.open)return;const a=tileOf(cur);cur=null;sheetJob=null;seq++;clearTimeout(window.liveT);
 const done=()=>{dlg.close();dlg.style.transform='';$$('article.job.sel').forEach(x=>x.classList.remove('sel'))};
 if(fast===true||!a||!inView(a)||RM||!document.startViewTransition)done();
 else{const t=document.startViewTransition(()=>{done();tag(a,true)});t.ready.catch(()=>{});t.finished.finally(()=>tag(a,false)).catch(()=>{})}
-const u=new URL(location);u.searchParams.delete('job');history.replaceState(null,'',u)}
-function step(d){const a=tileOf(cur);if(!a)return;const box=a.closest('section.list,details')||document,all=$$('article.job',box).filter(x=>!x.hidden),i=all.indexOf(a),n=all[i+d];
+const u=new URL(location);u.searchParams.delete('job');u.searchParams.delete('sheet');history.replaceState(null,'',u)}
+function step(d){const a=tileOf(cur);if(!a||sheetJob)return;const box=a.closest('section.list,details')||document,all=$$('article.job',box).filter(x=>!x.hidden),i=all.indexOf(a),n=all[i+d];
 if(n)open1(n.dataset.id,{dir:d});else{const j=$('.jv',dlg);j.classList.remove('bump');void j.offsetWidth;j.classList.add('bump')}}
 document.addEventListener('click',e=>{const n=e.target.closest('#jd .nav');if(n)return step(+n.dataset.d);const a=e.target.closest('article.job');if(a)open1(a.dataset.id);if(e.target===dlg)closeJob()});
 addEventListener('keydown',e=>{if(!dlg.open||/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))return;if(e.key==='ArrowRight'||e.key==='j')step(1);if(e.key==='ArrowLeft'||e.key==='k')step(-1)});
@@ -3513,6 +3726,127 @@ const want=P.get('job');glide($('.tabs2'));
 if(want){const a=$(`article.job[data-id="${CSS.escape(want)}"]`);if(a){const s=a.closest('section.list'),d=a.closest('details');if(s)pick(s.dataset.b,false);if(d)d.open=true;
 requestAnimationFrame(()=>{a.scrollIntoView({block:'center',behavior:RM?'auto':'smooth'});a.classList.add('ping')})}open1(want)}
 </script>"""
+
+
+# The answer sheet: the job's card turned over. Paste the form, then shape each answer by hand: pull its edge for length,
+# select words to change them, tap underlined words for the CV line behind them. No chat: the page is the conversation.
+SHEET_JS = r"""<style>
+#jd:has(.sheet){max-width:940px}#jd{scrollbar-color:var(--axis) transparent;scrollbar-width:thin}.sheet .dh h3{view-transition-name:none}
+.back{margin:0;border:0;color:var(--muted);padding:6px 10px;border-radius:8px}.back:hover{background:var(--bg);color:var(--fg)}
+.paste{position:relative;border:1px solid var(--line);border-radius:12px;background:var(--bg);padding:14px 16px;transition:border-color .2s}
+.paste:focus-within{border-color:var(--s1)}.paste textarea{display:block;width:100%;border:0;outline:0;resize:none;background:none;color:var(--fg);font:15px/1.55 system-ui;field-sizing:content;min-height:3.1em;max-height:40vh}
+.paste footer{display:flex;align-items:center;gap:12px;margin-top:10px;font-size:12px;color:var(--muted)}.paste button{margin:0 0 0 auto}
+.qa{position:relative;display:grid;grid-template-columns:44px minmax(0,1fr);gap:0 14px;padding:26px 0 18px;border-bottom:1px solid var(--line)}
+.qa>.no{font:600 26px/1.1 system-ui;color:var(--axis);font-variant-numeric:tabular-nums;text-align:right}
+.qa .q{font-weight:600;font-size:14px;line-height:1.45;margin:3px 0 10px;white-space:pre-line}.qa .q small{font-weight:400;color:var(--muted);margin-left:8px;white-space:nowrap}
+.ans{font-size:16px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;max-width:66ch;outline:0}
+.ans::selection,.ans *::selection{background:color-mix(in srgb,var(--s1) 32%,transparent)}
+.pf{background:none;color:inherit;cursor:pointer;text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--good) 65%,transparent);text-decoration-thickness:1.5px;text-underline-offset:4px}
+.pf.no2{text-decoration-style:wavy;text-decoration-color:var(--warn);text-decoration-thickness:1px}.pf:focus-visible{outline:2px solid var(--s1);outline-offset:2px;border-radius:2px}
+.src{display:block;margin:8px 0;padding:0 0 0 12px;border-left:3px solid var(--good);font-size:13px;line-height:1.5;color:var(--muted);animation:handoff .24s cubic-bezier(.2,.8,.2,1)}.src.no2{border-color:var(--warn)}
+.blank{font:inherit;font-size:15px;border:0;border-bottom:2px dashed var(--s1);background:color-mix(in srgb,var(--s1) 10%,transparent);color:var(--fg);padding:0 6px;border-radius:4px 4px 0 0;max-width:100%;field-sizing:content;min-width:9ch}
+.blank:focus{outline:0;border-bottom-style:solid}.nudge{animation:bump .3s}
+.pull{position:relative;max-width:66ch;height:30px;margin:4px 0 6px;cursor:ns-resize;touch-action:none;user-select:none;-webkit-user-select:none;display:flex;align-items:center;gap:10px;color:var(--muted);font-size:16px;border-radius:6px}.pull span{font-size:12px;font-variant-numeric:tabular-nums}
+.pull span::after{content:"↕";margin-left:8px;color:var(--s1);font-size:14px}
+.pull::before,.pull::after{content:"";flex:1;height:1px;background:var(--line);transition:background .2s}.pull:hover::before,.pull:hover::after,.pull.on::before,.pull.on::after{background:var(--s1)}
+.pull:focus-visible{outline:2px solid var(--s1)}.pull b{color:var(--fg);font-weight:600}.pull.over b{color:var(--bad)}.pull.on{color:var(--s1)}.pull.on b{color:var(--s1)}
+.cut{overflow:hidden;-webkit-mask:linear-gradient(#000 calc(100% - 28px),transparent);mask:linear-gradient(#000 calc(100% - 28px),transparent)}
+.rules{background:repeating-linear-gradient(transparent 0 26px,var(--line) 26px 27px)}
+.tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px}.tools button{margin:0}.tools .say{flex:1 1 220px;min-width:0;border:0;border-bottom:1px solid var(--line);background:none;color:var(--fg);font:14px system-ui;padding:6px 2px;outline:0}
+.tools .say:focus{border-color:var(--s1)}.ver{display:inline-flex;align-items:center;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.ver button{border:0;padding:4px 8px;font-size:15px;line-height:1}.ver button:disabled{opacity:.3;cursor:default}
+.quiet{border:0;color:var(--muted)}.quiet:hover{color:var(--fg)}.chk{font-size:13px;color:var(--warn);margin:0 0 8px}
+.edit{width:100%;max-width:66ch;font:16px/1.7 system-ui;color:var(--fg);background:var(--bg);border:1px solid var(--s1);border-radius:8px;padding:8px 10px;field-sizing:content;min-height:6em}
+.busy .ans{opacity:.35;transition:opacity .3s}.busy .pull,.busy .tools{pointer-events:none;opacity:.4}
+.ink{display:grid;gap:12px;padding:26px 0 18px 58px}.ink i{height:2px;border-radius:2px;background:var(--fg);transform-origin:left;animation:ink 2.6s cubic-bezier(.4,0,.2,1) infinite}
+.ink i:nth-child(2){animation-delay:.35s;width:94%}.ink i:nth-child(3){animation-delay:.7s;width:61%}@keyframes ink{0%{transform:scaleX(0);opacity:.7}55%,70%{transform:scaleX(1);opacity:.7}100%{transform:scaleX(1);opacity:0}}
+.ink.wait i{animation:none;opacity:.12}.ink p,.fail{font-size:13px!important;color:var(--muted);margin:0}.fail{color:var(--bad);padding:10px 0;display:flex;gap:10px;align-items:center}.fail button{margin:0}
+.reword{position:absolute;z-index:6;display:flex;gap:4px;align-items:center;width:min(400px,calc(100vw - 48px));padding:5px;background:var(--card);border:1px solid var(--axis);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.28);animation:pop .18s cubic-bezier(.2,.9,.3,1.25);transform-origin:var(--ox,50%) 0}
+.reword input{flex:1;min-width:0;border:0;outline:0;background:none;color:var(--fg);font:14px system-ui;padding:6px 8px}.reword button{margin:0}
+.sheet .end{font-size:12px;color:var(--muted);margin-top:16px}
+@media (max-width:700px){.back span{display:none}.sheet .dh h3{font-size:17px!important}.qa{grid-template-columns:minmax(0,1fr)}.qa>.no{text-align:left;font-size:18px;margin-bottom:4px}.ink{padding-left:0}.paste textarea,.tools .say,.reword input{font-size:16px}}
+</style><script>
+let sheetT,sheetD,sel=null;const nWords=t=>(t.replace(/\[\[(.*?)\]\]/g,'x').match(/\S+/g)||[]).length;
+const askPost=async d=>{const r=await fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});if(!r.ok)throw r.status;return r.json()};
+async function turn(swap,back){const s=back?-1:1;if(RM||!dlg.animate){swap();return}
+await dlg.animate([{transform:'perspective(1600px) rotateY(0)'},{transform:`perspective(1600px) rotateY(${90*s}deg)`}],{duration:170,easing:'cubic-bezier(.5,0,.9,.5)'}).finished;swap();
+dlg.animate([{transform:`perspective(1600px) rotateY(${-90*s}deg)`},{transform:'perspective(1600px) rotateY(0)'}],{duration:300,easing:'cubic-bezier(.15,.8,.25,1)'})}
+async function openSheet(id){const img=$('.dh img',dlg)?.getAttribute('src'),title=$('.dh h3',dlg)?.textContent||'',meta=$('.dh .meta',dlg)?.textContent||'';sheetJob=id;sheetD=null;clearTimeout(window.liveT);
+const u=new URL(location);u.searchParams.set('sheet',1);history.replaceState(null,'',u);
+await turn(()=>{if(sheetJob!==id)return;dlg.scrollTop=0;dlg.innerHTML=`<div class="jv sheet"><div class=dh>${img?`<img src="${esc(img)}" alt="">`:'<div class=nologo></div>'}<div><h3>Application questions</h3><div class=meta>${esc(title)}${meta?' · '+esc(meta.split(' · ')[0]):''}</div></div><button class=back onclick="leaveSheet()">Back<span> to job</span></button><span class=dnav><button class=x onclick="closeJob()" aria-label=Close title="Close (Esc)">×</button></span><i class=grab aria-hidden=true></i></div>
+<form class=paste><textarea rows=2 maxlength=20000 aria-label="Questions from the form" placeholder="Paste the questions from the application form. One or the whole page, word limits included."></textarea><footer><span>Written by Opus 5.6 from your CV. Each request uses a little of your Claude plan.</span><button class=go>Write answers</button></footer></form>
+<div class=qas></div><p class=end></p></div>`});
+$('.paste textarea',dlg)?.focus({preventScroll:true});loadSheet(id)}
+function leaveSheet(){const id=sheetJob;clearTimeout(sheetT);const u=new URL(location);u.searchParams.delete('sheet');history.replaceState(null,'',u);
+fetch('/job/'+encodeURIComponent(id)).then(r=>r.text()).then(t=>turn(()=>{if(sheetJob!==id)return;sheetJob=null;dlg.innerHTML=t;dlg.scrollTop=0;wire(dlg);if(t.includes('data-live'))open1(id,{quiet:true})},true))}
+async function loadSheet(id){clearTimeout(sheetT);try{const r=await fetch('/ask?job='+encodeURIComponent(id));if(r.ok&&sheetJob===id)draw(await r.json())}catch(e){}
+if(sheetJob===id&&dlg.open&&(!sheetD||sheetD.asks.some(a=>a.status!=='error')))sheetT=setTimeout(()=>loadSheet(id),1500)}
+function answerHtml(v){const marks=[];for(const p of v.proof||[]){const i=v.text.indexOf(p.words);if(i>=0&&!p.words.includes('[[')&&!marks.some(m=>i<m.e&&m.i<i+p.words.length))marks.push({i,e:i+p.words.length,p})}
+for(const m of v.text.matchAll(/\[\[(.*?)\]\]/g))marks.push({i:m.index,e:m.index+m[0].length,b:m[1]});marks.sort((a,b)=>a.i-b.i);
+let h='',at=0;for(const m of marks){if(m.i<at)continue;h+=esc(v.text.slice(at,m.i));const t=v.text.slice(m.i,m.e);
+h+=m.p?`<span class="pf${m.p.ok||m.p.source==='you told Opus'?'':' no2'}" role=button tabindex=0 data-s="${esc(m.p.source)}">${esc(t)}</span>`:`<input class=blank data-t="${esc(t)}" placeholder="${esc(m.b)}" aria-label="Fill in: ${esc(m.b)}">`;at=m.e}
+return h+esc(v.text.slice(at))}
+function limitOf(l){const m=/([\d,]+)\s*(word|char)/i.exec(l||'');return m&&{n:+m[1].replace(/,/g,''),chars:m[2].toLowerCase()==='char'}}
+function count(v,lim){const L=limitOf(lim),n=L&&L.chars?v.text.length:nWords(v.text);return{n,over:!!L&&n>L.n,t:`<b>${n}</b>${L?' of '+L.n:''} ${L&&L.chars?'characters':'words'}`}}
+function qaHtml(a,i,busy,fail){const v=a.versions[a.cur],k=count(v,a.lim),n=a.versions.length;
+return `<div class=no>${i+1}</div><div><div class=q>${esc(a.question)}${a.lim?`<small>${esc(a.lim)}</small>`:''}</div><div class=ans>${answerHtml(v)}</div>
+<div class="pull${k.over?' over':''}" role=slider tabindex=0 aria-label="Answer length in words" aria-valuemin=5 aria-valuemax=1000 aria-valuenow=${nWords(v.text)} title="Pull up for shorter, down for longer"><span>${k.t}</span></div>
+${(v.check||[]).length?`<p class=chk>Check ${v.check.map(esc).join(', ')}: not in your CV or the ad.</p>`:''}
+${fail?`<div class=fail><span>${esc(fail.note||'That didn’t work.')}</span><button data-a=dismiss data-ask=${fail.id}>OK</button></div>`:''}
+<div class=tools><button class=copy data-a=copy>Copy</button><input class=say maxlength=1000 placeholder="Change something, or add a fact it should use" aria-label="What to change in this answer">
+${n>1?`<span class=ver><button data-a=pick data-n=${a.cur-1} aria-label="Previous version"${a.cur?'':' disabled'}>‹</button>${a.cur+1} of ${n}<button data-a=pick data-n=${a.cur+1} aria-label="Next version"${a.cur<n-1?'':' disabled'}>›</button></span>`:''}
+<button class=quiet data-a=edit>Edit</button><button class=quiet data-a=drop>Remove</button></div></div>`}
+function draw(d){sheetD=d;const box=$('.qas',dlg);if(!box)return;const late=d.off?'Claude is switched off on your PC, so this is waiting.':d.pc==null||d.pc>90?'Waiting for your PC. This starts by itself once it’s on.':'';
+const keep=new Set;d.answers.forEach((a,i)=>{const ask=d.asks.find(x=>x.answer_id===a.id),busy=ask&&ask.status!=='error',sig=JSON.stringify([a,i,ask]);let el=$(`.qa[data-id="${a.id}"]`,box);keep.add(String(a.id));
+if(!el){el=document.createElement('article');el.className='qa in';el.dataset.id=a.id;box.append(el)}if(el._sig!==sig){const say=$('.say',el)?.value;el._sig=sig;el.innerHTML=qaHtml(a,i,busy,ask&&!busy?ask:null);if(say&&!busy&&el.classList.contains('busy')===false)$('.say',el).value=say}
+el.classList.toggle('busy',!!busy);el.title=busy&&late?late:''});
+$$('.qa',box).forEach(e=>{if(!keep.has(e.dataset.id))e.remove()});$$('.ink,.fail.top',box).forEach(e=>e.remove());
+d.asks.filter(a=>!a.answer_id).forEach(a=>{const e=document.createElement('div');if(a.status==='error'){e.className='fail top';e.innerHTML=`<span>${esc(a.note||'That didn’t work.')}</span><button data-a=dismiss data-ask=${a.id}>OK</button>`}
+else{e.className='ink'+(late?' wait':'');e.setAttribute('role','status');e.innerHTML=`<i></i><i></i><i></i><p>${late||'Opus is reading the form against your CV. Usually under a minute.'} ${a.status==='queued'&&late?`<button data-a=dismiss data-ask=${a.id}>Cancel</button>`:''}</p>`}box.append(e)});
+if(late&&d.asks.some(a=>a.answer_id&&a.status!=='error')&&!d.asks.some(a=>!a.answer_id)){const e=document.createElement('div');e.className='ink wait';e.innerHTML=`<p>${late}</p>`;box.append(e)}
+$('.end',dlg).textContent=(d.answers.length?'Underlined words are backed by a line in your CV: tap one to see it. Select any words to change just those.':'')+(d.usd?` Used so far: $${d.usd.toFixed(2)} at API prices.`:'')}
+async function send(d,el){if(el)el.classList.add('busy');try{const r=await askPost(d);if(sheetJob){draw(r);loadSheet(sheetJob)}return true}catch(e){if(el)el.classList.remove('busy');alert('That didn’t go through. Nothing was changed.');return false}}
+const ansOf=el=>sheetD.answers.find(a=>a.id==el.dataset.id);
+function plain(el){const c=$('.ans',el).cloneNode(true);$$('.src',c).forEach(x=>x.remove());const live=$$('.ans .blank',el);$$('.blank',c).forEach((b,i)=>b.replaceWith(live[i].value.trim()||b.dataset.t));return c.textContent}
+dlg.addEventListener('submit',async e=>{if(!e.target.matches('.paste'))return;e.preventDefault();const t=$('textarea',e.target),b=$('button',e.target);if(!t.value.trim())return t.focus();b.disabled=true;if(await send({a:'new',job:sheetJob,text:t.value}))t.value='';b.disabled=false});
+dlg.addEventListener('click',async e=>{const p=e.target.closest('.pf');if(p&&getSelection().isCollapsed)return source(p);
+const b=e.target.closest('.sheet [data-a]');if(!b)return;const el=b.closest('.qa'),a=b.dataset.a;
+if(a==='dismiss')return send({a,id:+b.dataset.ask});if(a==='pick')return send({a,id:+el.dataset.id,n:+b.dataset.n});
+if(a==='drop'){if(confirm('Remove this question and all its versions?'))send({a,id:+el.dataset.id});return}
+if(a==='copy'){const empty=$$('.blank',el).find(x=>!x.value.trim());if(empty){empty.focus();empty.classList.remove('nudge');void empty.offsetWidth;empty.classList.add('nudge');b.textContent='Fill the blank first'}
+else{try{await navigator.clipboard.writeText(plain(el));b.textContent='Copied'}catch(x){const r=document.createRange();r.selectNodeContents($('.ans',el));getSelection().removeAllRanges();getSelection().addRange(r);b.textContent='Selected: copy it'}}setTimeout(()=>b.textContent='Copy',1600);return}
+if(a==='edit'){const old=ansOf(el).versions[ansOf(el).cur].text,t=document.createElement('textarea');t.className='edit';t.value=old;$('.ans',el).replaceWith(t);t.focus();b.textContent='Save';b.dataset.a='save';b.classList.remove('quiet');return}
+if(a==='save'){const t=$('.edit',el).value.trim(),v=ansOf(el).versions[ansOf(el).cur].text;if(!t||t===v){el._sig='';draw(sheetD);return}send({a,id:+el.dataset.id,text:t})}});
+function source(p){const s=p.nextElementSibling;if(s&&s.classList.contains('src'))return s.remove();$$('.src',dlg).forEach(x=>x.remove());const bad=p.classList.contains('no2'),x=document.createElement('span');x.className='src'+(bad?' no2':'');
+x.textContent=p.dataset.s==='you told Opus'?'You told Opus this yourself.':bad?'Not found word for word in your CV, so check it. Opus gave: '+(p.dataset.s||'nothing'):p.dataset.s.replace(/\*\*/g,'').replace(/^[-#\s]+/,'');p.after(x)}
+dlg.addEventListener('change',e=>{if(!e.target.matches('.blank')||!e.target.value.trim())return;const el=e.target.closest('.qa');send({a:'save',id:+el.dataset.id,text:plain(el)})});
+dlg.addEventListener('keydown',e=>{const el=e.target.closest('.qa');if(e.target.matches('.pf')&&(e.key==='Enter'||e.key===' ')){e.preventDefault();return source(e.target)}
+if(e.target.matches('.blank')&&e.key==='Enter')e.target.blur();
+if(e.target.matches('.say')&&e.key==='Enter'&&e.target.value.trim())send({a:'redo',id:+el.dataset.id,say:e.target.value.trim()},el).then(ok=>{if(ok&&$('.say',el))$('.say',el).value=''});
+if(e.target.matches('.pull')){const now=+e.target.getAttribute('aria-valuenow'),d={ArrowUp:-10,ArrowLeft:-10,ArrowDown:10,ArrowRight:10}[e.key];
+if(d){e.preventDefault();const n=Math.max(5,Math.min(1000,now+d));e.target.setAttribute('aria-valuenow',n);e.target.classList.add('on');$('span',e.target).innerHTML=`<b>${n}</b> words, Enter to rewrite`}
+else if(e.key==='Enter')send({a:'redo',id:+el.dataset.id,words:now},el);else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();el._sig='';draw(sheetD)}}});
+// pull an answer's lower edge: up trims it, down gives it room, and letting go rewrites it to that length
+let pl=null;dlg.addEventListener('pointerdown',e=>{const h=e.target.closest('.pull');if(!h)return;e.preventDefault();const el=h.closest('.qa'),box=$('.ans',el);if(!box)return;pl={h,el,box,y:e.clientY,H:box.offsetHeight,w:nWords(ansOf(el).versions[ansOf(el).cur].text)};h.setPointerCapture(e.pointerId);h.classList.add('on')});
+dlg.addEventListener('pointermove',e=>{if(!pl)return;const H=Math.max(24,pl.H+e.clientY-pl.y);pl.t=Math.max(5,Math.min(1000,Math.round(pl.w*H/pl.H/5)*5));pl.box.style.height=H+'px';pl.box.classList.toggle('cut',H<pl.H);pl.box.classList.toggle('rules',H>pl.H);
+$('span',pl.h).innerHTML=Math.abs(pl.t-pl.w)<Math.max(5,pl.w*.08)?`<b>${pl.w}</b> words`:`rewrite to about <b>${pl.t}</b> words`});
+const letGo=ok=>{if(!pl)return;const {h,el,box,w,t}=pl;pl=null;h.classList.remove('on');box.style.height='';box.classList.remove('cut','rules');if(ok&&t&&Math.abs(t-w)>=Math.max(5,w*.08))send({a:'redo',id:+el.dataset.id,words:t},el);else{el._sig='';draw(sheetD)}};
+dlg.addEventListener('pointerup',()=>letGo(true));dlg.addEventListener('pointercancel',()=>letGo(false));
+// select words: change only those, or cut them for free
+const unword=()=>{$('.reword',dlg)?.remove();sel=null};
+document.addEventListener('pointerup',e=>{if(!sheetJob||e.target.closest&&e.target.closest('.reword'))return;setTimeout(()=>{const s=getSelection(),t=s.toString().trim(),n=s.anchorNode&&s.anchorNode.parentElement,box=n&&n.closest('.ans');
+unword();if(!box||s.isCollapsed||t.length<2)return;const el=box.closest('.qa'),cur=ansOf(el).versions[ansOf(el).cur].text;if(!cur.includes(t)||el.classList.contains('busy'))return;
+const r=s.getRangeAt(0).getBoundingClientRect(),h=el.getBoundingClientRect(),W=Math.min(400,innerWidth-48),x=Math.max(0,Math.min(h.width-W,r.left+r.width/2-h.left-W/2));const pre=document.createRange();pre.setStart(box,0);pre.setEnd(s.getRangeAt(0).startContainer,s.getRangeAt(0).startOffset);const c=pre.cloneContents();$$('.src',c).forEach(x=>x.replaceWith(''));
+let at=-1;for(let k=c.textContent.split(t).length;k--;)at=cur.indexOf(t,at+1);if(at<0)at=cur.indexOf(t);sel={el,t,cur,at};  // the one you picked, if it appears twice
+
+const f=document.createElement('form');f.className='reword';f.style.left=x+'px';f.style.top=r.bottom-h.top+8+'px';f.style.setProperty('--ox',r.left+r.width/2-h.left-x+'px');
+f.innerHTML='<input maxlength=1000 placeholder="Say this differently: how?" aria-label="How to change the selected words"><button>Rewrite</button><button type=button class=quiet>Cut</button>';el.append(f);
+f.onsubmit=ev=>{ev.preventDefault();ev.stopPropagation();const how=$('input',f).value.trim()||'Say it better.';const q=sel,twice=q.cur.split(q.t).length>2;unword();send({a:'redo',id:+q.el.dataset.id,part:q.t,say:how+(twice?` (the one in "${q.cur.slice(Math.max(0,q.at-40),q.at+q.t.length+40)}")`:'')},q.el)};
+$('.quiet',f).onclick=()=>{const q=sel;unword();const t2=(q.cur.slice(0,q.at)+q.cur.slice(q.at+q.t.length)).replace(/ {2,}/g,' ').replace(/ ([.,;:])/g,'$1').trim();if(t2)send({a:'save',id:+q.el.dataset.id,text:t2})}},10)});
+addEventListener('keydown',e=>{if(e.key==='Escape'&&sel){e.preventDefault();unword()}},true);
+if(P.get('sheet')&&want){const go2=()=>$('.dh h3',dlg)&&!$('.skel',dlg)?openSheet(want):cur===want&&setTimeout(go2,100);go2()}
+</script>"""
+
+
 BAR_JS = """<script>setInterval(async()=>{try{const r=await fetch('/api/bar');if(r.ok)document.getElementById('sbar').innerHTML=await r.text()}catch(e){}},60000)</script>"""
 
 

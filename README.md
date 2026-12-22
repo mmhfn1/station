@@ -73,7 +73,9 @@ A **morning brief** written by the local model arrives as a push notification at
 3. **Pre-evaluated.** The local model pulls out facts from the ad: role type, years asked for, visa sponsorship,
    location, pay and required skills. Plain code then turns those facts into a 1–5 score, using career-ops'
    screening rules. The model never sets the score itself.
-4. **Scored.** Jobs that pass go to career-ops on your PC for a second, stronger opinion.
+4. **Scored.** Jobs that pass go to career-ops on your PC for a second, stronger opinion. Again the model only judges the
+   parts and code does the sum. UK employers are checked against the Home Office's
+   [register of licensed sponsors](https://www.gov.uk/government/publications/register-of-licensed-sponsors-workers), fetched weekly.
 5. **Priced.** Code reads any pay stated in the ad. Station then combines it with the same employer's other
    ads, Adzuna market data for the same level and place, and the pay trend. The model only picks where in that
    range you sit, and every number it writes is checked against the evidence.
@@ -104,7 +106,6 @@ Both need the same accounts:
 | Gmail with an [app password](https://myaccount.google.com/apppasswords) | Job alerts and application replies | Free (needs 2-Step Verification) |
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | career-ops scoring and CV writing | A Claude subscription or API key |
 | [Adzuna API](https://developer.adzuna.com) | Salary market data (optional) | Free developer keys |
-| [ntfy](https://ntfy.sh) | Push notifications (optional) | Free |
 
 Station itself uses only Python's standard library, so there is nothing to `pip install`.
 
@@ -284,13 +285,16 @@ letter. It runs on your PC through Claude Code.
    - macOS or Linux: add `*/15 * * * * cd /path/to/station && python3 worker.py --log` with `crontab -e`.
 
 ✅ **Check:** in the career-ops folder, `claude -p "reply with ok"` prints `ok`. Do this first: it creates the
-transcript folder Station counts spending from, and Station makes no Claude calls until it can see that. Then
+transcript folder Station counts spending from, and Station makes no CVs until it can
+see that. Then
 `python worker.py` runs without errors.
 
 **Spending limits.** Before each Claude call, the worker adds up what has been used so far, at API prices:
 
 - `CV_LIMIT` (default $2.50): one CV and cover letter run. At the limit, the cover letter isn't started.
-- `SCORE_LIMIT` (default $0.20): job scoring in any 5 hours. At the limit, jobs wait.
+- Job scoring has no limit, so final scores arrive as soon as the PC sees the job. Each job is scored once, and a failed call
+  pauses scoring for 10 minutes.
+- *Application questions* on a job costs one Opus call (`ANSWER_MODEL`) each time you ask, and never runs by itself.
 - `CLAUDE_OFF=1` stops every Claude call.
 
 A call that has started is never cut off, so a run can end slightly over its limit.
@@ -300,19 +304,16 @@ A call that has started is never cut off, so a run can end slightly over its lim
 ## Optional extras
 
 <details>
-<summary><b>Push notifications (ntfy)</b></summary>
+<summary><b>Notifications</b></summary>
 
-Install the [ntfy app](https://ntfy.sh) on your phone and pick a hard-to-guess topic name. Set
-`NTFY_URL=https://ntfy.sh/<your-topic>` in `.env`. The morning brief and fresh job finds then arrive as pushes.
+Station sends its own notifications for the morning brief and fresh job finds, with no other app or account. Job
+notifications have *Create CV* and *Close job* buttons.
 
-To keep notifications private, self-host ntfy. On a Termux phone:
+1. Browsers only allow this over https, so set up the public address below first.
+2. Open that address on your phone, choose *Add to Home screen* in the browser menu, and open Station from its icon.
+3. Server page > *Turn on notifications*, then *Send a test*.
 
-1. Download the `linux_arm64` build from [ntfy's releases](https://github.com/binwiederhier/ntfy/releases) into
-   `~/ntfy/`, and run `pkg install proot`. Android blocks the plain binary, and `proot` gets around that.
-2. Create `~/ntfy/server.yml` with `base-url: "http://PHONE_IP:8086"` and `listen-http: "PHONE_IP:8086"`.
-3. Add `while :; do proot $HOME/ntfy/ntfy serve -c $HOME/ntfy/server.yml; sleep 15; done` as `~/ntfy/run.sh`
-   to the boot script.
-4. Set `NTFY_URL=http://PHONE_IP:8086/station`.
+Messages go through your browser's push service (Google's for Chrome), encrypted so only your browser can read them.
 
 </details>
 
@@ -360,7 +361,7 @@ The worker and notification routes aren't available there. List any extra pages 
 - [ ] Jobs appear and get a *Pre* score within a few minutes
 - [ ] Passing jobs get a *career-ops* score within about 15 minutes while the PC is on
 - [ ] *Create CV + cover letter* on a strong job produces two PDFs and a zip download
-- [ ] (with ntfy) a push arrives for a fresh job, and for the 08:00 brief
+- [ ] (with notifications on) one arrives for a fresh job, and for the 08:00 brief
 
 ---
 
@@ -439,14 +440,16 @@ test suite has a minimal example.
 
 | File | Role |
 |---|---|
+| `sponsors.py` | Looks employers up in the UK register of licensed visa sponsors |
 | `station.py` | The server: collectors, scoring, salary engine, pages and API |
 | `access.py` | Checks the Cloudflare login for an optional public address |
 | `monitor.py` | Device and model stats for the Server page |
+| `push.py` | Encrypts and sends the notifications |
 | `worker.py` | The PC side: career-ops runs, LinkedIn and Adzuna relay |
 | `usage.py` | Counts Claude tokens on the PC for the Server page |
 | `docs/` | The website |
 
-Ports: 8085 dashboard, 8087 model (local only), 8086 self-hosted ntfy. Runtime files (all gitignored):
+Ports: 8085 dashboard, 8087 model (local only). Runtime files (all gitignored):
 `station.db`, `log.txt`, `logos/`, `files/`, `li_gate.json`, `serve.pid`.
 
 ---
@@ -460,7 +463,7 @@ Ports: 8085 dashboard, 8087 model (local only), 8086 self-hosted ntfy. Runtime f
   [ggml-org](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF), under the
   [Gemma terms of use](https://ai.google.dev/gemma/terms)
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) by Anthropic, which drives career-ops
-- [Termux](https://termux.dev), [Tailscale](https://tailscale.com) and [ntfy](https://ntfy.sh)
+- [Termux](https://termux.dev) and [Tailscale](https://tailscale.com)
 - Data:
   - [Adzuna API](https://developer.adzuna.com)
   - public job board APIs from [Greenhouse](https://developers.greenhouse.io/job-board.html),

@@ -165,7 +165,7 @@ assert "&lt;script&gt;" in page and "<script>alert" not in page
 assert [station.bucket(r) for r in c.execute("select * from jobs order by id")] == ["green", "co", "red", "new"]
 assert 'data-b=green' in page and "Charts appear after" in page and "Awaiting analysis" in page
 d1, d2, d4 = (station.job_detail(c, i) for i in ("1", "2", "4"))
-assert "CV ready" in d1 and "/files/x-cover.pdf" in d1 and "fits" in d1 and "next scoring run" in d1
+assert "CV ready" in d1 and "/files/x-cover.pdf" in d1 and "fits" in d1
 assert "Regenerate CV + cover letter" in d1 and "Create CV + cover letter" not in d1
 assert 'data-hold><input type=hidden name=id value="1"><button name=a value=go class="hold"' in d1  # costs usage: hold to confirm
 assert "role=menu hidden" in d1 and "class=dtabs role=tablist" in d1 and 'data-t=app' in d1
@@ -234,7 +234,7 @@ with open(os.path.join(root, "mine", "chat.jsonl"), "w", encoding="utf-8") as f:
     f.write(said("b", "claude-opus-5-5", 30, input_tokens=100, output_tokens=100))
 mt_ = usage.Meter(root, "career")
 hr = time.time() - 3600
-assert mt_.spent(hr) == 0.002 + 0.02 + 0.001 + 0.02 and mt_.spent(hr, scoring=True) == 0, mt_.spent(hr)
+assert mt_.spent(hr) == 0.002 + 0.02 + 0.001 + 0.02 and mt_.spent(hr, "Job scoring") == 0, mt_.spent(hr)
 assert mt_.spent(time.time() - 5) == 0  # a run only pays for calls made since it started
 with open(run_, "a", encoding="utf-8") as f:
     f.write(said("c", "claude-sonnet-5-5", 10, input_tokens=0, output_tokens=1000)[:-9])  # still being written
@@ -257,6 +257,13 @@ assert tk["claude"]["tasks"][0]["runs"] == 1 and station.meta(c, "claude_seen")[
 snap = json.loads(json.dumps(monitor.snapshot(c)))
 assert snap["now"] is None and snap["llm"]["gen_tps"] == 125.0
 assert monitor.pct([1, 2, 3, 4, 100], 99) == 100 and monitor.pct([], 50) is None
+with open(os.path.join(root, "career", "run2.jsonl"), "w", encoding="utf-8") as f:  # Opus answers are workflow, but no CV pays for them
+    f.write(json.dumps({"type": "user", "timestamp": iso(20), "message": {"content": "Application questions. Write"}}) + "\n")
+    f.write(said("q", "claude-opus-5-6", 5, input_tokens=0, output_tokens=1000))
+before = mt_.spent(hr, "Job scoring") + mt_.spent(hr)
+assert mt_.spent(hr, "Application answers") == .02 and mt_.spent(hr, "Job scoring") + mt_.spent(hr) == before
+assert [bool(station.SENIOR.search(t)) for t in ("Vice President, AI Engineer", "Analyst - Vice-President", "Data Analyst, VP", "SVP Data",
+        "Quant Researcher, Assistant Vice President", "Data Analyst - AVP", "Data Analyst")] == [True] * 4 + [False] * 3
 # --- applied roles: marked time kept, replies sorted by the model, rounds counted, ghosting after 30 days
 class FakeReply(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -347,7 +354,6 @@ assert 'class=on aria-current=true>date' in station.render(c, "/jobs") and "<h3 
 assert "<h3 class=day>" in station.render(c, "/jobs", {"sort": "date"})
 assert ">Jobs</h1>" in station.render(c, "/") and 'href="/jobs" class=on' in station.render(c, "/")
 assert "rel=icon" in station.render(c, "/")
-assert station.ntfy_icon().endswith("/icon-line.png")
 # --- CV + cover letter as one zip; only files that exist, basenames only
 import io, zipfile
 srv = ThreadingHTTPServer(("127.0.0.1", 0), station.Handler)
@@ -515,7 +521,8 @@ assert [t for _, t in station.tabs()] == ["Jobs", "Fake", "Server"]
 assert ">Fake page</h1>" in station.render(c, "/fake") and "fake body" in station.render(c, "/fake")
 assert station.db().execute("select count(*) from fake").fetchone()[0] == 0
 assert "a fake problem" in station.brief_facts(c)["problems"]
-assert station.collect(c)["fake-net"] == "fake net ran"
+with um.patch.object(station, "get", side_effect=urllib.error.URLError("offline")):  # never the real LinkedIn, 20 s apart
+    assert station.collect(c)["fake-net"] == "fake net ran"
 station.meta(c, "daily_done", {})
 with um.patch.object(station, "write_brief", lambda c: None):  # the daily hook runs after 05:00
     msg = station.daily_once(c)
@@ -611,21 +618,85 @@ station.get, station.time.sleep = real_get, real_sleep
 c.execute("delete from meta where key='sources'")
 # --- a push for a fresh board find that passes pre-evaluation, once
 PUSHED = []
-class FakeNtfy(BaseHTTPRequestHandler):
-    def do_POST(self):
-        PUSHED.append((dict(self.headers), self.rfile.read(int(self.headers["Content-Length"])).decode()))
-        self.send_response(200); self.end_headers()
-    def log_message(self, *a): pass
-fn = ThreadingHTTPServer(("127.0.0.1", 0), FakeNtfy)
-threading.Thread(target=fn.serve_forever, daemon=True).start()
-os.environ["NTFY_URL"] = f"http://127.0.0.1:{fn.server_port}/station"
-c.execute("update jobs set pre_verdict='PASS', pre_score=4.1, seen_at=?, alerted_at=null, closed_at=null where id='google:9001'", (station.now(),))
-assert station.alert_new(c) == 1 and station.alert_new(c) == 0
-h, body = PUSHED[0]
-assert h["Title"] == "New job match" and h["Click"] == "https://www.google.com/about/careers/applications/jobs/results/9001"
-assert body.startswith("Data Analyst, Ads\nGoogle · London") and "4.1/5 (strong)" in body
+SUB = {"endpoint": "https://fcm.googleapis.com/fcm/send/abc", "keys": {"p256dh": "B" * 87, "auth": "a" * 22}}
+assert station.push_form(c, {"a": "on", "sub": SUB}) == {}
+for bad in ({**SUB, "endpoint": "http://127.0.0.1:8085/act"}, {**SUB, "endpoint": "https://evil.example/fcm.googleapis.com/x"},
+            {**SUB, "keys": {}}, None, "x"):
+    assert station.push_form(c, {"a": "on", "sub": bad}) is None, bad  # only a real push service, or Station could be aimed anywhere
+with um.patch.object(station, "push_key", lambda c: "k"), um.patch.object(station.push, "send", lambda k, s, d: PUSHED.append(json.loads(d))):
+    c.execute("update jobs set alerted_at=1")
+    c.execute("update jobs set pre_verdict='PASS', pre_score=4.1, seen_at=?, alerted_at=null, closed_at=null where id='google:9001'", (station.now(),))
+    assert station.alert_new(c) == 1 and station.alert_new(c) == 0
+    assert station.notify(c, "t", "£" * 5000) == 1 and len(json.dumps(PUSHED.pop(), ensure_ascii=False).encode()) < 3900  # 4 KB is the services' limit
+m = PUSHED[0]
+assert (m["title"], m["url"], m["job"]) == ("Data Analyst, Ads", "/jobs?job=google%3A9001", "google:9001")
+assert m["text"].startswith("Google · London") and "Gemma scored it 4.1/5" in m["text"]
+# --- only a score of 3.5 or more is worth a push, and career-ops' score counts over Gemma's
+def pushed(**over):
+    c.execute("delete from jobs where id='al1'")
+    row = {"id": "al1", "title": "Analyst", "company": "Acme", "seen_at": station.now(), "pre_verdict": "MARGINAL", "pre_score": 3.4, **over}
+    c.execute(f"insert into jobs({','.join(row)}) values({','.join('?' * len(row))})", list(row.values()))
+    n = station.alert_new(c)
+    c.execute("delete from jobs where id='al1'")
+    return n
+assert [pushed(), pushed(pre_score=3.5), pushed(co_status="scored", co_score=3.5), pushed(pre_score=4, co_status="scored", co_score=2.9),
+        pushed(pre_score=4, applied_at=1), pushed(pre_score=4, closed_at=1), pushed(pre_score=None)] == [0, 1, 1, 0, 0, 0, 0]
+def gone(*a): raise urllib.error.HTTPError("", 410, "gone", None, None)
+with um.patch.object(station, "push_key", lambda c: "k"), um.patch.object(station.push, "send", gone):
+    assert station.notify(c, "t", "x") == 0 and not c.execute("select 1 from push_subs").fetchone()  # uninstalled: forgotten
 assert any(x["name"] == "Google" and x.get("seen") == 2 or x["name"] == "Google" for x in station.sources_status(c))
-os.environ.pop("NTFY_URL"); fn.shutdown(); fn.server_close()
+# --- the buttons on a notification: they work before career-ops has scored the job, and never start a second paid run
+c.execute("update jobs set co_status='queued', go_status=null where id='google:9001'")
+with um.patch.object(station, "liveness", lambda j: "open"):
+    assert station.act_from_push(c, "google:9001", "go").startswith("CV queued")
+    c.execute("update jobs set go_status='running' where id='google:9001'")
+    assert "already being written" in station.act_from_push(c, "google:9001", "go")
+    assert c.execute("select go_status from jobs where id='google:9001'").fetchone()[0] == "running"
+assert station.act_from_push(c, "google:9001", "close") == "Job closed." and "already closed" in station.act_from_push(c, "google:9001", "go")
+# --- message encryption and signing, against the worked examples in RFC 8291 and RFC 6979
+V = ("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", "BTBZMqHH6r4Tts7J_aSIgg",
+     b"When I grow up, I want to be a watermelon", station.access.b64("DGv6ra1nlYgDCS1FRnbzlw"), "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")
+assert station.push.enc(station.push.encrypt(*V)) == (
+    "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_"
+    "yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN")
+sk = station.push.enc(bytes.fromhex("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721"))
+assert station.push.sign(sk, b"sample", 0xA6E3C57DD01ABE90086538398355DD4C3B17AA873382B0F24D6129493D8AAD60).hex().upper() == (
+    "EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8")
+try:
+    station.push.point(b"\x04" + b"\x01" * 64)
+    raise AssertionError("a point off the curve must be refused")
+except ValueError:
+    pass
+k = station.push_key(c); assert k == station.push_key(c)
+assert json.loads(station.access.b64(station.push.token(k, SUB["endpoint"]).split(".")[1]))["aud"] == "https://fcm.googleapis.com"
+# --- the answer sheet: each thing asked for is paid for once, versions are kept, and nothing restarts by itself
+c.execute("insert into jobs(id, title, company, jd, salary) values('q1', 'Analyst', 'Acme', 'x', ?)", (json.dumps({"answer": "Around £40,000."}),))
+A = lambda **d: station.sheet_act(c, d)
+assert A(a="new", job="none", text="Why us?") is None and A(a="new", job="q1", text="  ") is None
+assert A(a="new", job="q1", text="Why us?") == "q1" == A(a="new", job="q1", text="Why us?")  # a double tap asks once
+ask = station.next_ask(c, 0)
+assert ask["text"] == "Why us?" and ask["salary"] == "Around £40,000." and ask["job"]["company"] == "Acme" and station.next_ask(c, 0) == {}
+station.save_answers(c, {"id": ask["id"], "usd": .1, "answers": [{"question": "Why us?", "limit": "50 words", "text": "I halved report errors by 40%.",
+                                                                  "proof": [{"words": "40%", "source": "x", "ok": True}], "check": []}]})
+station.save_answers(c, {"id": ask["id"], "answers": [{"question": "again", "text": "again"}]})  # a repeated report adds nothing
+sh = station.sheet(c, "q1")
+assert len(sh["answers"]) == 1 and not sh["asks"] and sh["usd"] == .1
+aid = sh["answers"][0]["id"]
+assert A(a="redo", id=aid) is None and A(a="redo", id=aid, say="x", part="not in it") is None and A(a="redo", id=aid, words="50") is None
+assert A(a="redo", id=aid, words=20) == "q1" == A(a="redo", id=aid, words=30)  # one change at a time
+ask = station.next_ask(c, 0)
+assert ask["words"] == 20 and ask["answer"]["text"].startswith("I halved") and station.next_ask(c, 0) == {}
+station.save_answers(c, {"id": ask["id"], "error": "timed out"})
+assert station.sheet(c, "q1")["asks"][0]["status"] == "error" and station.next_ask(c, 0) == {}  # failed: waits for you
+assert A(a="save", id=aid, text="I halved report errors.") == "q1"
+got = station.sheet(c, "q1")["answers"][0]
+assert got["cur"] == 1 and got["versions"][1]["proof"] == [] and got["versions"][0]["text"].endswith("40%.")
+assert A(a="pick", id=aid, n=0) == "q1" and A(a="pick", id=aid, n=9) is None
+c.execute("insert into asks(job_id, want, status, at) values('q1', '{}', 'working', ?)", (station.now() - 700,))
+assert station.sheet(c, "q1")["asks"][-1]["status"] == "error"  # the PC died mid-answer: said so, not repeated
+assert A(a="drop", id=aid) == "q1" and station.sheet(c, "q1")["answers"] == []
+for t in ("answers", "asks"): c.execute(f"delete from {t}")
+c.execute("delete from jobs where id='q1'")
 # --- adding a company: the hiring system is recognised from the link (or the links inside its careers page)
 D = station.detect_source
 assert D("Acme", "https://boards.greenhouse.io/acme")["id"] == "acme"
@@ -739,26 +810,28 @@ assert json.loads(c.execute("select skills from jobs where id='sk1'").fetchone()
 assert any(r["skill"] == "python" for r in station.market(c)["rows"])
 station.llm_json = real_llm
 
+assert station.score_job({"title": "Data Analyst", "location": "Mumbai, Maharashtra, India", "jd": "", "source": None, "id": "1"},
+                         {**F, "archetype": "data_analyst", "cv_match": 5})[1] == "FAIL"  # no country outside the targets passes
 # --- calibration: fitted on old verdicts, tested on newer ones, used only if it agrees with career-ops more often
 c.execute("delete from jobs where id like 'cal%'")
 FF = {"archetype": "data_analyst", "years_required": 1, "no_sponsorship": False, "needs_dutch_or_german": False,
       "security_clearance": False, "fully_remote": False, "high_travel": False, "salary_per_year": 0, "currency": "none",
       "cv_match": 4, "missing_tools": []}
-for i in range(120):  # Gemma likes Bengaluru jobs; career-ops fails nearly all of them. London it agrees with.
-    blr = i % 2 == 0
+for i in range(120):  # Gemma likes Norwich jobs; career-ops fails nearly all of them. London it agrees with.
+    norwich = i % 2 == 0
     c.execute("insert into jobs(id, url, alert, seen_at, title, company, location, jd, pre_facts, co_status, co_score, "
               "co_verdict, co_at) values(?,?,?,?,?,?,?,?,?,'scored',?,?,?)",
               (f"cal{i}", "u", "a", station.now() - 30 * 86400, "Data Analyst", f"C{i}",
-               "Bengaluru, Karnataka, India" if blr else "London, England, United Kingdom", "x", json.dumps(FF),
-               2.2 if blr else 4.0, "FAIL" if blr else "PASS", 1000 + i))
+               "Norwich, England, United Kingdom" if norwich else "London, England, United Kingdom", "x", json.dumps(FF),
+               2.2 if norwich else 4.0, "FAIL" if norwich else "PASS", 1000 + i))
 r = station.calibrate(c)
 cal = station.meta(c, "calib")
 assert cal["accepted"] and cal["agree_cal"] > cal["agree_raw"], cal
-blr_adj = [t for t in cal["live"]["table"] if t["level"] == "Bengaluru"][0]
-assert blr_adj["adj"] == -0.5 and blr_adj["n"] == 60 and blr_adj["passed"] == 0  # capped at half a point
+norwich_adj = [t for t in cal["live"]["table"] if t["level"] == "Norwich"][0]
+assert norwich_adj["adj"] == -0.5 and norwich_adj["n"] == 60 and norwich_adj["passed"] == 0, norwich_adj  # capped at half a point
 jb = c.execute("select * from jobs where id='cal0'").fetchone()
 s0, v0, why = station.calibrated(c, jb, FF)
-assert "Bengaluru -0.5 (career-ops passed 0 of 60)" in why and s0 < station.score_job(jb, FF)[0]
+assert "Norwich -0.5 (career-ops passed 0 of 60)" in why and s0 < station.score_job(jb, FF)[0]
 # with no real pattern the table is not used
 c.execute("update jobs set co_score=3.0, co_verdict='MARGINAL' where id like 'cal%'")
 c.execute("delete from meta where key='calib'")
@@ -913,6 +986,7 @@ for p in ("/jobs", "/server", "/api/stats", "/icon.png", "/files/cv-1.pdf", "/ap
 st, hd = public("/jobs")
 assert st == 200 and hd["X-Frame-Options"] == "DENY" and hd["Cache-Control"] == "private, no-store", (st, hd)
 auth = {"Authorization": "Bearer " + os.environ["WORKER_TOKEN"]}
+assert public("/api/ask", **auth)[0] == 404 and public("/ask?job=1")[0] == 200
 assert public("/api/work", **auth)[0] == 404 and public("/api/go", data=b"{}", **auth)[0] == 404 and public("/notify", data=b"{}")[0] == 404
 assert public("/act", data=b"a=x", Origin="https://evil.example")[0] == 403  # another site can't press buttons with your login
 # --- both doors serve the same app: a page differs only where a private page is hidden
@@ -934,6 +1008,46 @@ with um.patch.object(worker.time, "sleep"), um.patch.object(worker.urllib.reques
         raise AssertionError("a refusal must be reported")
     except urllib.error.HTTPError:
         assert uo.call_count == 1
+for ran, ends in ((0, 14), (13, 14), (14.5, 14), (14.9, 29), (17, 29), (29.5, 29), (31, 44)):  # minutes; starts come every 15
+    assert worker.leave_at(0, ran * 60) == ends * 60, (ran, worker.leave_at(0, ran * 60) / 60)
+# --- scoring has no limit, so a job must never be paid for twice, and a failing Claude must not be called in a loop
+with um.patch.object(worker, "score", return_value=True) as sc, um.patch.object(worker, "api", return_value={"score": [{"id": "1"}]}):
+    worker.score_all([{"id": "1"}])
+    assert sc.call_count == 1
+    sc.reset_mock(); sc.return_value = False
+    worker.score_all([{"id": "2"}])
+    assert sc.call_count == 1 and worker.SCORE_WAIT[0] > time.time() + 500
+worker.SCORE_WAIT[0] = 0
+assert worker.reply('[claude-code:unrecognized_model] {"model":"claude-sonnet-5-6"}\n{"is_error":false,"result":"hi {}"}\n')["result"] == "hi {}"
+assert worker.reply("no json") is None
+# --- the score is worked out here, never by Claude: no guessed pay, and no dealbreaker outweighed by a good match
+T = lambda line, jd="": (lambda t: t and t[:3])(worker.total(line, jd))
+base = "role=4 pay=none location=3 cv=3 flags=0 years=2 senior=no priority=no visa=na sponsor=none dq=none"
+assert T(base) == (3.5, "PASS", "") and T(base.replace("flags=0", "flags=1")) == (3.0, "MARGINAL", "")
+assert T(base.replace("pay=none", "pay=5"), "competitive pay, 25 days off") == T(base)  # a guess is ignored
+assert T(base.replace("pay=none", "pay=5"), "£45,000") == (3.9, "PASS", "")
+assert T("role=5 pay=none location=1 cv=5 flags=0 years=0 senior=no visa=na sponsor=none dq=none") == (2.5, "FAIL", "outside your target countries")
+assert T(base.replace("dq=none", "dq=no sponsorship offered")) == (2.5, "FAIL", "no sponsorship offered")
+assert T(base.replace("senior=no", "senior=yes")) == (2.5, "FAIL", "senior grade") and T(base.replace("senior=no", "")) is None
+assert T(base.replace("years=2", "years=6"))[1:] == ("FAIL", "asks 6+ years")
+assert T("") is None and T(base.replace("cv=3", "cv=9")) is None and T(base.replace("role=4", "")) is None
+ck = worker.checked({"question": "q", "text": "I halved report errors by 40% in 7 weeks. [[2 references]]", "proof": [
+    {"words": "halved report errors", "source": "- **Halved report errors** by 10-40%"}, {"words": "7 weeks", "source": "in 7 weeks"}, {"words": "gone", "source": "x"}]},
+    "- Halved report errors by 10-40% at Acme")
+assert [p["ok"] for p in ck["proof"]] == [True, False] and ck["check"] == ["7"], ck  # an invented claim is marked, not trusted
+# --- sponsorship comes from the Home Office register: a name Claude gives counts only if it is on it
+import sponsors
+R = sponsors.Register(["Barclays Bank PLC", "The Bank of New York Mellon", "AMAZON UK SERVICES LTD", "Puro Ventures Ltd t/a Speedy Freight", "Oho Group Limited"])
+assert R.find("Amazon")[0] == "AMAZON UK SERVICES LTD" and R.find("Speedy Freight")[0] and R.find("Barclays") == (None, ["Barclays Bank PLC"])
+assert R.find("Amazing Ltd") == (None, []) and R.find("") == (None, [])
+def V(company, visa, sponsor):
+    t = worker.total(base.replace("visa=na sponsor=none", f"visa={visa} sponsor={sponsor}"), "", company, R)
+    return t and (t[0], t[3])
+assert V("Amazon", "silent", "none") == (3.5, "On the UK sponsor register as AMAZON UK SERVICES LTD.")
+assert V("BNY", "silent", "The Bank of New York Mellon")[0] == 3.5 and V("BNY", "silent", "BNY Made Up Ltd")[0] == 3.0
+assert R.legal("Barclays Ltd") == "Barclays Bank PLC" and sponsors.Register(["Meta Data Ltd", "Meta Loop Ltd"]).legal("Meta") is None
+assert next(t for p, t in worker.usage.TASKS if re.match(p, worker.SCORING)) == "Job scoring"  # the token tracker still knows a scoring call
+assert V("Oho Group", "silent", "agency")[0] == 3.0 and V("Nobody", "offered", "none")[0] == 3.5 and V("Amazon", "maybe", "none") is None
 worker.CO = os.path.join(tmp, "co")
 for d in ("output", "reports"):
     os.makedirs(os.path.join(worker.CO, d))
