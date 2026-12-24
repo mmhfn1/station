@@ -275,6 +275,9 @@ letter. It runs on your PC through Claude Code.
      rules.
    - `modes/_custom.md` (from `_custom.template.md`): your standing answers. CV runs are unattended, so
      career-ops reads these instead of asking you questions.
+
+   Optional: `data/answer-guide.md`, for the answers to application questions. Put facts your CV has no room for under
+   `## Facts`, and answers you liked under `## Examples`.
 4. On the PC, `.env` needs `STATION_URL` (the address of Station) and the same `WORKER_TOKEN` as the server.
 5. Run the worker every 15 minutes. Each run keeps checking for work every minute, and CV requests go first.
    - Windows, in cmd:

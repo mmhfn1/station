@@ -2159,7 +2159,8 @@ def save_answers(c, d):
     if not a or a["status"] == "done":
         return
     got = [{"question": str(x["question"])[:2000], "lim": str(x.get("limit") or "")[:60],
-            "v": {"text": str(x["text"]).strip(), "by": "opus", "proof": x.get("proof") or [], "check": x.get("check") or []}}
+            "v": {"text": str(x["text"]).strip(), "by": "opus", "proof": x.get("proof") or [], "check": x.get("check") or [],
+                  "note": str(x.get("note") or "")[:300]}}
            for x in d.get("answers") or [] if x.get("question") and str(x.get("text") or "").strip()]
     if a["answer_id"] and got:
         r = c.execute("select * from answers where id=?", (a["answer_id"],)).fetchone()
@@ -3794,6 +3795,7 @@ function qaHtml(a,i,busy,fail){const v=a.versions[a.cur],k=count(v,a.lim),n=a.ve
 return `<div class=no>${i+1}</div><div><div class=q>${esc(a.question)}${a.lim?`<small>${esc(a.lim)}</small>`:''}</div><div class=ans>${answerHtml(v)}</div>
 <div class="pull${k.over?' over':''}" role=slider tabindex=0 aria-label="Answer length in words" aria-valuemin=5 aria-valuemax=1000 aria-valuenow=${nWords(v.text)} title="Pull up for shorter, down for longer"><span>${k.t}</span></div>
 ${(v.check||[]).length?`<p class=chk>Check ${v.check.map(esc).join(', ')}: not in your CV or the ad.</p>`:''}
+${v.note?`<p class=chk>${esc(v.note)}</p>`:''}
 ${fail?`<div class=fail><span>${esc(fail.note||'That didn’t work.')}</span><button data-a=dismiss data-ask=${fail.id}>OK</button></div>`:''}
 <div class=tools><button class=copy data-a=copy>Copy</button><input class=say maxlength=1000 placeholder="Change something, or add a fact it should use" aria-label="What to change in this answer">
 ${n>1?`<span class=ver><button data-a=pick data-n=${a.cur-1} aria-label="Previous version"${a.cur?'':' disabled'}>‹</button>${a.cur+1} of ${n}<button data-a=pick data-n=${a.cur+1} aria-label="Next version"${a.cur<n-1?'':' disabled'}>›</button></span>`:''}

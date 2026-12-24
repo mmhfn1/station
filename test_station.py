@@ -677,11 +677,12 @@ assert A(a="new", job="q1", text="Why us?") == "q1" == A(a="new", job="q1", text
 ask = station.next_ask(c, 0)
 assert ask["text"] == "Why us?" and ask["salary"] == "Around £40,000." and ask["job"]["company"] == "Acme" and station.next_ask(c, 0) == {}
 station.save_answers(c, {"id": ask["id"], "usd": .1, "answers": [{"question": "Why us?", "limit": "50 words", "text": "I halved report errors by 40%.",
-                                                                  "proof": [{"words": "40%", "source": "x", "ok": True}], "check": []}]})
+                                                                  "proof": [{"words": "40%", "source": "x", "ok": True}], "check": [], "note": "Is this true?"}]})
 station.save_answers(c, {"id": ask["id"], "answers": [{"question": "again", "text": "again"}]})  # a repeated report adds nothing
 sh = station.sheet(c, "q1")
 assert len(sh["answers"]) == 1 and not sh["asks"] and sh["usd"] == .1
 aid = sh["answers"][0]["id"]
+assert sh["answers"][0]["versions"][0]["note"] == "Is this true?"  # shown beside the answer, never inside it
 assert A(a="redo", id=aid) is None and A(a="redo", id=aid, say="x", part="not in it") is None and A(a="redo", id=aid, words="50") is None
 assert A(a="redo", id=aid, words=20) == "q1" == A(a="redo", id=aid, words=30)  # one change at a time
 ask = station.next_ask(c, 0)
@@ -1040,6 +1041,7 @@ ck = worker.checked({"question": "q", "text": "I halved report errors by 40% in 
 assert [p["ok"] for p in ck["proof"]] == [True, False] and ck["check"] == ["7"], ck  # an invented claim is marked, not trusted
 assert "[[" not in worker.checked({"text": "I can start [[date, e.g. May]]. I know SQL."}, "")["text"] and worker.checked({"text": "[[why]]"}, "")["text"] == ""
 assert worker.section("a\n## B) x\ny\n## C) z", "## B)", "\n## C)") == "## B) x\ny" and worker.section("a", "## B)", "\n## C)") == ""
+assert worker.checked({"text": "Yes."}, "")["note"] == "" and worker.checked({"text": "Yes.", "note": " Check it. "}, "")["note"] == "Check it."
 # --- sponsorship comes from the Home Office register: a name Claude gives counts only if it is on it
 import sponsors
 R = sponsors.Register(["Barclays Bank PLC", "The Bank of New York Mellon", "AMAZON UK SERVICES LTD", "Puro Ventures Ltd t/a Speedy Freight", "Oho Group Limited"])
@@ -1070,6 +1072,14 @@ def career_ops(prompt, extra, timeout, watch=None):
     return True, ""
 worker.api = lambda path, data=None, raw=None: sent.append((path, data))
 worker.claude, worker.pdf_problems, worker.METER.spent = career_ops, lambda p, cover: [], lambda *a: 0.5
+# an answer sees your own facts and examples; a number that is only in an example is still flagged
+os.makedirs(os.path.join(worker.CO, "data"))
+open(os.path.join(worker.CO, "data", "answer-guide.md"), "w", encoding="utf-8").write("# Guide\n\n## Facts\n- Judged 120 ads\n\n## Examples\nQUESTION: x\nI cut 77 things.\n")
+with um.patch.object(worker, "claude", return_value=(True, json.dumps({"answers": [{"question": "q", "text": "It judged 120 ads and cut 77.", "note": "n"}]}))) as cl:
+    worker.answer({"id": 5, "text": "Your project?", "job": {"id": "1", "url": "https://x/1", "company": "Acme", "title": "DS", "location": "", "seniority": "",
+                                                              "emp_type": "", "posted": "", "applicants": "", "jd": "x"}})
+assert "## MORE FACTS\n## Facts\n- Judged 120 ads" in cl.call_args[0][0] and "## EXAMPLES\n## Examples" in cl.call_args[0][0]
+assert sent.pop()[1]["answers"][0]["check"] == ["77"] and not sent
 made("output/older-job.pdf", 60)
 jobn = {"id": "1", "url": "https://x/1", "company": "Acme", "title": "Data Scientist", "location": "", "seniority": "",
         "emp_type": "", "posted": "", "applicants": "", "jd": "x"}
