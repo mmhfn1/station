@@ -58,6 +58,7 @@ def load_env(path=os.path.join(HOME, ".env")):
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 os.environ.setdefault(k.strip(), v.strip())
+                os.unsetenv(k.strip())  # stays readable here, but programs Station starts don't inherit it
 
 
 def env(key, default=None):
@@ -3058,6 +3059,9 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
+        me = self.connection.getsockname()[0]
+        if self.client_address[0] == me != "127.0.0.1":  # a program on this device (Claude runs here too), not the user
+            VIEW.public = True
         u = urllib.parse.urlparse(self.path)
         for m in extras():
             if hasattr(m, "get") and m.get(self, u):
